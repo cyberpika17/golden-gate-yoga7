@@ -1,0 +1,316 @@
+diff -ruN base/crates/stela-boot/src/engine/start.rs power/crates/stela-boot/src/engine/start.rs
+--- base/crates/stela-boot/src/engine/start.rs	2026-12-24 15:37:50
++++ power/crates/stela-boot/src/engine/start.rs	2026-12-26 02:49:08
+@@ -563,6 +563,7 @@
+         remappers,
+         work: kernel_work,
+     } = start_platform(handoff, &mut host_owner, options, native_processors);
++    balance_amd_laptop(options, host_firmware.as_deref());
+     ask_for_speed();
+     // The signing service is asked only during an install, so a boot that
+     // installs nothing leaves the adapter to the guest. An install without a
+@@ -925,6 +926,22 @@
+ /// for [`balance_processors`].
+ static PACKAGE_BUDGET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+ static PM_PROFILE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
++
++/// Have the cores take amd-pstate's laptop default on the AMD laptops
++/// `stela_boot_core::cpu_balance::amd_laptop` names by the PC's captured
++/// SMBIOS, before any processor asks for its speed. Any other PC, and one
++/// whose SMBIOS was not captured, asks for full speed as before.
++fn balance_amd_laptop(options: &Options, firmware: Option<&stela_drivers::firmware::Catalog>) {
++    let pc = stela_boot_core::cpu_balance::amd_laptop_of(options, firmware);
++    if let Some(pc) = pc {
++        stela_boot_core::host_performance::AMD_BALANCED
++            .store(true, core::sync::atomic::Ordering::Relaxed);
++        output::arguments(format_args!(
++            "FEATURES balanced AMD CPU request on: this PC is a {pc}; --no-cpu-balanced turns it \
++             off\n"
++        ));
++    }
++}
+ 
+ /// Make the balanced HWP request on the boot processor, and have every
+ /// processor that starts later make it. Only on the boot processor, before
+diff -ruN base/crates/stela-boot-core/src/cpu_balance.rs power/crates/stela-boot-core/src/cpu_balance.rs
+--- base/crates/stela-boot-core/src/cpu_balance.rs	2026-12-24 15:37:50
++++ power/crates/stela-boot-core/src/cpu_balance.rs	2026-12-26 02:52:33
+@@ -114,6 +114,50 @@
+     }
+ }
+ 
++/// The AMD laptops whose cores take amd-pstate's laptop default
++/// ([`crate::host_performance::AMD_BALANCED`]) unasked, by the SMBIOS system
++/// vendor and product name, and what they are called.
++///
++/// LENOVO 83JR (Ryzen AI 7 350, whose integrated Radeon 860M shares the
++/// package's power): on the owner's PC under another macOS set-up, turning
++/// CPPC on at this energy preference took the idle battery drain from 31.8
++/// to 10.7 W and all-core clocks from 4543/3325 to 4506/3292 MHz, one reading
++/// each. That compared it with CPPC off, not with this boot's full-speed
++/// request, and nothing was measured under Stambha.
++const AMD_LAPTOPS: [(&[u8], &[u8], &str); 1] =
++    [(b"LENOVO", b"83JR", "Lenovo Yoga 7 2-in-1 14AKP10")];
++
++/// The name of the PC with this SMBIOS system `vendor` and `product` where
++/// its cores take the balanced AMD request: one of [`AMD_LAPTOPS`], unless
++/// `--no-cpu-balanced` or `--laptop off` keeps full speed.
++pub fn amd_laptop(options: &System, vendor: &[u8], product: &[u8]) -> Option<&'static str> {
++    use crate::host_identity::smbios_text;
++    if options.no_cpu_balanced || options.laptop() == Laptop::Off {
++        return None;
++    }
++    let (vendor, product) = (smbios_text(vendor)?, smbios_text(product)?);
++    AMD_LAPTOPS
++        .iter()
++        .find(|pc| pc.0 == vendor && pc.1 == product)
++        .map(|pc| pc.2)
++}
++
++/// [`amd_laptop`] for the PC whose SMBIOS `firmware` holds, or none where it
++/// was not captured or does not name the PC.
++pub fn amd_laptop_of(
++    options: &System,
++    firmware: Option<&stela_drivers::firmware::Catalog>,
++) -> Option<&'static str> {
++    use stela_drivers::firmware::smbios::{self, Observation};
++    let identity = smbios::load(firmware?).ok()?.identity;
++    match (identity.system_vendor, identity.product_name) {
++        (Observation::Value(vendor), Observation::Value(product)) => {
++            amd_laptop(options, vendor, product)
++        }
++        _ => None,
++    }
++}
++
+ /// Whether the heartbeats watch the package's power limit: on a Mobile or
+ /// Tablet profile with an Intel package limit read, unless an option settles
+ /// the request (`--no-cpu-balanced`, `--laptop off`) or the cores have the
+@@ -227,6 +271,57 @@
+             ..INSPIRON
+         };
+         assert_eq!(with("--system", motobook), Decision::LowPower(22_000));
++    }
++
++    #[test]
++    fn only_the_named_amd_laptop_is_balanced_and_an_option_keeps_full_speed() {
++        let named = |line: &str, vendor: &[u8], product: &[u8]| {
++            amd_laptop(&System::parse(line).unwrap(), vendor, product)
++        };
++        assert_eq!(
++            named("--system", b"LENOVO\0", b"83JR\0"),
++            Some("Lenovo Yoga 7 2-in-1 14AKP10")
++        );
++        for (vendor, product) in [
++            (&b"LENOVO\0"[..], &b"83JQ\0"[..]),
++            (b"LENOVO\0", b"83JR1\0"),
++            (b"ASUS\0", b"83JR\0"),
++            (b"LENOVO\0", b"\0"),
++        ] {
++            assert_eq!(named("--system", vendor, product), None);
++        }
++        for line in ["--system --no-cpu-balanced", "--system --laptop off"] {
++            assert_eq!(named(line, b"LENOVO\0", b"83JR\0"), None, "{line}");
++        }
++    }
++
++    /// A firmware catalog holding a captured SMBIOS that names one system.
++    fn catalog(vendor: &str, product: &str) -> stela_drivers::firmware::Catalog {
++        use stela_drivers::firmware::{Catalog, smbios::Captured};
++        let mut table = alloc::vec![1u8, 8, 1, 0, 1, 2, 3, 0];
++        table.extend_from_slice(format!("{vendor}\0{product}\0V\0\0").as_bytes());
++        table.extend_from_slice(&[127, 4, 255, 255, 0, 0]);
++        let mut image = alloc::vec![0u8; 24];
++        image[..5].copy_from_slice(b"_SM3_");
++        (image[6], image[7], image[8], image[10]) = (24, 3, 8, 1);
++        image[12..16].copy_from_slice(&(table.len() as u32).to_le_bytes());
++        image[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
++        image[5] = 0u8.wrapping_sub(image.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
++        image.extend_from_slice(&table);
++        let mut captured = Captured::new(&*image.leak()).unwrap();
++        Catalog::from_persistent_handoff(alloc::vec![captured.take_resource().unwrap()]).unwrap()
++    }
++
++    #[test]
++    fn the_amd_laptop_is_found_in_a_captured_smbios() {
++        let options = System::parse("--system").unwrap();
++        let found = |vendor, product| amd_laptop_of(&options, Some(&catalog(vendor, product)));
++        assert_eq!(
++            found("LENOVO", "83JR"),
++            Some("Lenovo Yoga 7 2-in-1 14AKP10")
++        );
++        assert_eq!(found("LENOVO", "82QQ"), None);
++        assert_eq!(amd_laptop_of(&options, None), None, "no captured SMBIOS");
+     }
+ 
+     #[test]
+diff -ruN base/crates/stela-boot-core/src/host_performance/tests.rs power/crates/stela-boot-core/src/host_performance/tests.rs
+--- base/crates/stela-boot-core/src/host_performance/tests.rs	2026-12-24 15:37:50
++++ power/crates/stela-boot-core/src/host_performance/tests.rs	2026-12-26 02:28:56
+@@ -240,24 +240,49 @@
+ #[test]
+ fn amd_keeps_a_firmware_minimum_from_an_otherwise_empty_request() {
+     // amd-pstate's bios_min_perf: only the minimum field is set.
+-    let (value, bounds) = amd_request(0xa67c_3812, 0x5000).unwrap();
++    let (value, bounds) = amd_request(0xa67c_3812, 0x5000, false).unwrap();
+     assert_eq!(bounds.minimum, 0x50);
+     assert_eq!(value, 0x50a6);
+     // A request with other fields set holds no firmware minimum.
+-    let (_, bounds) = amd_request(0xa67c_3812, 0x8000_50a6).unwrap();
++    let (_, bounds) = amd_request(0xa67c_3812, 0x8000_50a6, false).unwrap();
+     assert_eq!(bounds.minimum, 0x7c);
+     // An empty request: the nominal level.
+-    let (_, bounds) = amd_request(0xa67c_3812, 0).unwrap();
++    let (_, bounds) = amd_request(0xa67c_3812, 0, false).unwrap();
+     assert_eq!(bounds.minimum, 0x7c);
+ }
+ 
+ #[test]
++fn balanced_amd_request_lets_the_cores_slow_down_and_still_boost() {
++    // Over the full-speed request the boot processor made first, upper bits
++    // kept: maximum highest, minimum lowest nonlinear, desired 0, EPP 0x80.
++    let (full, _) = amd_request(0xa67c_3812, 0xdead_0000_8000_12a6, false).unwrap();
++    assert_eq!(full, 0xdead_0000_0000_7ca6);
++    let (value, bounds) = amd_request(0xa67c_3812, full, true).unwrap();
++    assert_eq!(value, 0xdead_0000_8000_38a6, "{value:#x}");
++    assert_eq!(
++        bounds,
++        Bounds {
++            minimum: 0x38,
++            maximum: 0xa6
++        }
++    );
++    // The firmware's own minimum still wins, as amd-pstate's bios_min_perf.
++    let (_, bounds) = amd_request(0xa67c_3812, 0x5000, true).unwrap();
++    assert_eq!(bounds.minimum, 0x50);
++    // No lowest nonlinear level: never below the lowest.
++    let (_, bounds) = amd_request(0xa67c_0012, 0, true).unwrap();
++    assert_eq!(bounds.minimum, 0x12);
++    // No published levels: the firmware's request stays.
++    assert_eq!(amd_request(0, full, true), None);
++}
++
++#[test]
+ fn a_minimum_outside_the_published_range_is_clamped() {
+     // Nominal 0xc0 above highest 0xa6.
+-    let (_, bounds) = amd_request(0xa6c0_3812, 0).unwrap();
++    let (_, bounds) = amd_request(0xa6c0_3812, 0, false).unwrap();
+     assert_eq!(bounds.minimum, 0xa6);
+     // Nominal 0 below lowest 0x12.
+-    let (_, bounds) = amd_request(0xa600_3812, 0).unwrap();
++    let (_, bounds) = amd_request(0xa600_3812, 0, false).unwrap();
+     assert_eq!(bounds.minimum, 0x12);
+ }
+ 
+@@ -281,7 +306,7 @@
+     );
+     for (highest, nominal) in [(0xa6u64, 0x7cu64), (0xb0, 0x7c)] {
+         let capabilities = highest << 24 | nominal << 16 | 0x3812;
+-        let (_, bounds) = amd_request(capabilities, 0).unwrap();
++        let (_, bounds) = amd_request(capabilities, 0, false).unwrap();
+         tally.record(plain(Outcome::Cppc {
+             levels: Levels::amd(capabilities),
+             bounds,
+diff -ruN base/crates/stela-boot-core/src/host_performance.rs power/crates/stela-boot-core/src/host_performance.rs
+--- base/crates/stela-boot-core/src/host_performance.rs	2026-12-24 15:37:50
++++ power/crates/stela-boot-core/src/host_performance.rs	2026-12-26 02:34:40
+@@ -22,7 +22,9 @@
+ //!    the published levels checked first, then CPPC on, maximum the core's
+ //!    highest level, minimum the firmware's minimum where the request holds
+ //!    nothing else and else the nominal level, desired 0 and energy
+-//!    preference 0. A processor that publishes no levels takes tier 4.
++//!    preference 0. A processor that publishes no levels takes tier 4. On
++//!    the laptops [`crate::cpu_balance::amd_laptop`] names, amd-pstate's
++//!    laptop default instead ([`AMD_BALANCED`]).
+ //! 3. Intel enhanced SpeedStep (intel_pstate without HWP, `performance`):
+ //!    IA32_PERF_CTL asks for the single-core turbo ratio (the ratio limit
+ //!    MSR's lowest field, at least the maximum non-turbo ratio of
+@@ -348,21 +350,43 @@
+     ))
+ }
+ 
++/// Whether AMD CPPC takes amd-pstate's laptop default instead of full speed:
++/// under its `powersave` policy the minimum is the lowest nonlinear level
++/// and the energy preference `balance_performance`, with the maximum still
++/// the highest level, so a busy core may boost and an idle one slows down
++/// (`amd_pstate_epp_cpu_init`, `amd_pstate_verify` and
++/// `amd_pstate_epp_update_limit`, Linux v6.16 drivers/cpufreq/amd-pstate.c).
++/// Set before the other processors make their request, on the PCs
++/// [`crate::cpu_balance::amd_laptop`] names.
++pub static AMD_BALANCED: AtomicBool = AtomicBool::new(false);
++
++/// CPPC_REQ's energy preference under [`AMD_BALANCED`]
++/// (`AMD_CPPC_EPP_BALANCE_PERFORMANCE`).
++pub const AMD_BALANCED_EPP: u64 = 0x80;
++
+ /// The CPPC_REQ value for `capabilities`, or none to keep the firmware's
+ /// request: maximum 7:0 the highest level, minimum 15:8 the firmware's
+ /// minimum when the request holds nothing else (amd-pstate's
+ /// `bios_min_perf`, `msr_init_perf`) and else the nominal level, never
+ /// above the maximum nor below the lowest level; desired 23:16 = 0 and
+-/// energy preference 31:24 = 0. Bits 63:32 stay.
+-pub fn amd_request(capabilities: u64, current: u64) -> Option<(u64, Bounds)> {
++/// energy preference 31:24 = 0. Bits 63:32 stay. With `balanced`, the
++/// lowest nonlinear level (CPPC_CAP1 15:8) stands for the nominal one and
++/// the preference is [`AMD_BALANCED_EPP`].
++pub fn amd_request(capabilities: u64, current: u64, balanced: bool) -> Option<(u64, Bounds)> {
+     const MINIMUM: u64 = 0xff << 8;
+     let levels = Levels::amd(capabilities).ordered()?;
++    let (floor, preference) = if balanced {
++        ((capabilities >> 8) as u8, AMD_BALANCED_EPP << 24)
++    } else {
++        (levels.sustained, 0)
++    };
+     let firmware_minimum = (current & !MINIMUM == 0).then_some((current >> 8) as u8);
+     let minimum = firmware_minimum
+         .filter(|&minimum| minimum != 0)
+-        .unwrap_or(levels.sustained)
++        .unwrap_or(floor)
+         .clamp(levels.lowest, levels.highest);
+-    let value = (current & !0xffff_ffff) | u64::from(levels.highest) | u64::from(minimum) << 8;
++    let value =
++        (current & !0xffff_ffff) | u64::from(levels.highest) | u64::from(minimum) << 8 | preference;
+     Some((
+         value,
+         Bounds {
+@@ -653,7 +677,8 @@
+         unsafe {
+             let capabilities = registers.read(AMD_CPPC_CAP1);
+             let current = registers.read(AMD_CPPC_REQ);
+-            if let Some((value, bounds)) = amd_request(capabilities, current) {
++            let balanced = AMD_BALANCED.load(Ordering::Relaxed);
++            if let Some((value, bounds)) = amd_request(capabilities, current, balanced) {
+                 if registers.read(AMD_CPPC_ENABLE) & 1 == 0 {
+                     registers.write(AMD_CPPC_ENABLE, 1);
+                 }
+@@ -954,11 +979,14 @@
+         minimum.add(bounds.minimum);
+     }
+ 
+-    /// The energy preference the Intel requests took: `balanced` under
+-    /// [`INTEL_BALANCED`] where a processor took an HWP request, otherwise
++    /// The energy preference the requests took: `balanced` under
++    /// [`INTEL_BALANCED`] where a processor took an HWP request, or under
++    /// [`AMD_BALANCED`] where one took a CPPC request, otherwise
+     /// `performance`.
+     fn preference(&self) -> &'static str {
+-        if INTEL_BALANCED.load(Ordering::Relaxed) && self.count(0) > 0 {
++        if INTEL_BALANCED.load(Ordering::Relaxed) && self.count(0) > 0
++            || AMD_BALANCED.load(Ordering::Relaxed) && self.count(1) > 0
++        {
+             "balanced"
+         } else {
+             "performance"
+diff -ruN base/crates/stela-boot-core/src/options.rs power/crates/stela-boot-core/src/options.rs
+--- base/crates/stela-boot-core/src/options.rs	2026-12-24 15:37:50
++++ power/crates/stela-boot-core/src/options.rs	2026-12-26 02:29:35
+@@ -1071,7 +1071,8 @@
+     /// a low-power laptop drawing on its integrated GPU takes the balanced
+     /// request by default ([`crate::cpu_balance::decide`]), or while it runs
+     /// at its power limit ([`crate::cpu_balance::watches`]); it wins over
+-    /// `--cpu-balanced`.
++    /// `--cpu-balanced`. It also keeps full speed on the AMD laptops that
++    /// take the balanced request by name ([`crate::cpu_balance::amd_laptop`]).
+     pub no_cpu_balanced: bool,
+     /// Let the brightness keys drive the GPU's own Linux backlight
+     /// (`BACKLIGHT_RAW`, such as amdgpu's for an OLED panel) instead of

@@ -1,0 +1,2466 @@
+--- a/crates/stela-boot/src/engine/audio.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine/audio.rs	2026-12-26 04:02:33
+@@ -26,8 +26,11 @@
+ use stela_boot_core::guest_audio::{self, HIGH_FRAMES, HostOutput, Router, Stream};
+ use stela_boot_core::usb_audio_output::{Playback, UsbOutput};
+ use stela_drivers::{
+-    audio::PcmFormat,
+-    probe::native::hda::{Host, Output, OutputError, OutputRole},
++    audio::{PcmFormat, acp70::feed::RING_FRAMES as MICROPHONE_FRAMES},
++    probe::native::{
++        acp::Microphone,
++        hda::{Host, Output, OutputError, OutputRole},
++    },
+     usb::audio::{Error as UsbAudioError, Format, Progress, UsbAudio},
+ };
+ use stela_soc::usb::audio::{CHANNELS, Counters as GuestCounters, RING_FRAMES};
+@@ -46,6 +49,110 @@
+ static HOST_OUTPUT: AtomicPtr<Result<Box<dyn HostOutput>, String>> =
+     AtomicPtr::new(ptr::null_mut());
+ 
++/// The internal microphones the probe attached, ready but not recording,
++/// for the guest's service to take ([`GuestAudio::new`]).
++static HOST_MICROPHONE: AtomicPtr<HostMicrophone> = AtomicPtr::new(ptr::null_mut());
++
++/// With `--audio`, during the device start: keep the first of `found` for
++/// the guest's service, with the loader's root its registers and DMA pages
++/// are reached through. Only then is the guest's speaker cabled with an
++/// input ([`microphone_ready`]).
++pub(super) fn keep_microphone(found: &mut Vec<Microphone>, root: u64) {
++    if found.is_empty() || microphone_ready() {
++        return;
++    }
++    let host = found.remove(0);
++    output::arguments(format_args!(
++        "HOST MICROPHONE {}: AMD ACP digital microphones, 48000 Hz stereo, off until macOS \
++         opens the input\n",
++        host.location
++    ));
++    let kept = Box::into_raw(Box::new(HostMicrophone {
++        host,
++        root,
++        listening: guest_audio::Listening::default(),
++        open: false,
++        ended: false,
++        // Never grown, so no freed copy keeps sound.
++        frames: Vec::with_capacity(2 * MICROPHONE_FRAMES),
++    }));
++    HOST_MICROPHONE.store(kept, Ordering::Release);
++}
++
++/// Whether a host microphone is behind the guest's input.
++pub(super) fn microphone_ready() -> bool {
++    !HOST_MICROPHONE.load(Ordering::Acquire).is_null()
++}
++
++struct HostMicrophone {
++    host: Microphone,
++    root: u64,
++    listening: guest_audio::Listening,
++    /// Whether macOS listened at the last turn, for the log.
++    open: bool,
++    /// Whether the log said the microphones gave out.
++    ended: bool,
++    /// One turn's frames, zeroed once delivered.
++    frames: Vec<[i32; CHANNELS]>,
++}
++
++impl HostMicrophone {
++    /// Record while macOS has the input open and hand it what completed;
++    /// otherwise stop and clear. The log names each change and the counts,
++    /// never a sample.
++    fn serve(&mut self, devices: &parallel::Board, stamp: u64) {
++        let open = devices
++            .with(|devices| devices.microphone_status())
++            .is_some_and(|status| {
++                self.listening.observe(
++                    status.bits != 0,
++                    status.counters.packets,
++                    stamp,
++                    super::host::COUNTER_HZ,
++                )
++            });
++        if open != self.open {
++            self.open = open;
++            let counters = self.host.feed.counters();
++            output::arguments(format_args!(
++                "AUDIO guest microphone {}: frames={} late={} faults={}\n",
++                if open { "opened" } else { "closed" },
++                counters.frames,
++                counters.late,
++                counters.faults
++            ));
++        }
++        if !open && self.host.feed.idle() {
++            return;
++        }
++        {
++            // SAFETY: the loader root `storage::open` captured, which maps
++            // the function's registers and DMA pages for the whole run. A
++            // busy lock leaves the turn, a close included, to the next one.
++            let Some(_root) = (unsafe { RestoreRoot::try_enter(self.root) }) else {
++                return;
++            };
++            // A fault is counted, and recovered from or ended by the feed.
++            let _ = self.host.feed.service(open, &mut self.frames);
++        }
++        if let Some(error) = self.host.feed.ended()
++            && !self.ended
++        {
++            self.ended = true;
++            output::arguments(format_args!(
++                "HOST MICROPHONE {}: stopped for this boot, the input stays silent: {error:?}\n",
++                self.host.location
++            ));
++        }
++        if !self.frames.is_empty() {
++            let frames = &self.frames;
++            devices.with(|devices| devices.microphone_deliver(frames));
++            self.frames.fill([0; CHANNELS]);
++            self.frames.clear();
++        }
++    }
++}
++
+ /// With `--audio`, during the device start in the loader's root `root`:
+ /// take the first of `hosts` that starts an analog output, logging each
+ /// attempt, and keep it for the guest's service.
+@@ -311,6 +418,7 @@
+ const TAKE_MILLIS: u64 = 5;
+ 
+ pub(super) struct GuestAudio {
++    microphone: Option<Box<HostMicrophone>>,
+     router: Router,
+     stream: Stream,
+     /// The corrected count at the last take.
+@@ -334,7 +442,11 @@
+             // took it, once.
+             *unsafe { Box::from_raw(kept) }
+         };
++        let microphone = HOST_MICROPHONE.swap(ptr::null_mut(), Ordering::AcqRel);
+         let mut audio = Self {
++            // SAFETY: `keep_microphone` stored it from `Box::into_raw`; the
++            // swap above took it, once.
++            microphone: (!microphone.is_null()).then(|| unsafe { Box::from_raw(microphone) }),
+             router: Router::new(output),
+             stream: Stream::default(),
+             taken: 0,
+@@ -360,6 +472,9 @@
+             return;
+         }
+         self.taken = stamp;
++        if let Some(microphone) = &mut self.microphone {
++            microphone.serve(devices, stamp);
++        }
+         let frames = &mut self.frames;
+         let (status, taken) = devices.with(|devices| {
+             let status = devices.audio_status();
+--- a/crates/stela-boot/src/engine/start.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine/start.rs	2026-12-26 03:04:54
+@@ -2188,6 +2188,8 @@
+                 system_control: options.lid_sleep,
+                 trackpad: placement.guest_trackpad,
+                 audio: options.audio,
++                // Only with a host microphone attached and ready.
++                microphone: options.audio && super::audio::microphone_ready(),
+             },
+             scanout,
+             firmware: &firmware,
+--- a/crates/stela-boot/src/engine/storage.rs	2026-12-26 02:30:15
++++ b/crates/stela-boot/src/engine/storage.rs	2026-12-26 03:04:54
+@@ -2051,6 +2051,10 @@
+         super::audio::start_hda_output(&mut devices.hda_hosts, root);
+     }
+     Vec::leak(core::mem::take(&mut devices.hda_hosts));
++    // The internal microphones, attached only with `--audio` and only on the
++    // laptop the driver names, wait there for the guest to open its input.
++    super::audio::keep_microphone(&mut devices.microphones, root);
++    Vec::leak(core::mem::take(&mut devices.microphones));
+     // A USB device can connect, train its link and answer its first
+     // commands after its controller's start looked at the ports: the
+     // partitions this boot needs are waited for while the USB hosts report
+--- a/crates/stela-boot-core/src/guest_audio/tests.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/guest_audio/tests.rs	2026-12-26 03:05:17
+@@ -338,3 +338,25 @@
+     none.service();
+     assert!(!none.playing());
+ }
++
++/// The microphone is on only while macOS has its input open and collects
++/// from it, and off again half a second after it stops doing either.
++#[test]
++fn a_guest_that_stops_collecting_is_not_listening() {
++    const HZ: u64 = 1_000_000;
++    let mut listening = Listening::default();
++    assert!(!listening.observe(false, 0, 5 * HZ, HZ));
++    // Open, then given time for its first packet.
++    assert!(listening.observe(true, 0, 6 * HZ, HZ));
++    assert!(listening.observe(true, 0, 6 * HZ + 400_000, HZ));
++    assert!(!listening.observe(true, 0, 6 * HZ + 500_000, HZ));
++    assert!(listening.observe(true, 1, 9 * HZ, HZ));
++    assert!(!listening.observe(false, 1, 9 * HZ + 1, HZ));
++    // Hung with the input open; then collecting again.
++    assert!(listening.observe(true, 1, 10 * HZ, HZ));
++    assert!(listening.observe(true, 900, 11 * HZ, HZ));
++    for second in 12..20 {
++        assert!(!listening.observe(true, 900, second * HZ, HZ));
++    }
++    assert!(listening.observe(true, 901, 20 * HZ, HZ));
++}
+--- a/crates/stela-boot-core/src/guest_audio.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/guest_audio.rs	2026-12-26 03:05:11
+@@ -37,6 +37,32 @@
+ /// The most an output holds; frames past it are dropped: 120 ms.
+ pub const HIGH_FRAMES: usize = 120 * MS;
+ 
++/// Whether macOS is listening to its microphone: it has the input open and
++/// collects its packets, one a millisecond. A guest that hung or slept with
++/// the input open collects none, and [`Listening::LAPSE`] later the
++/// microphone is off until it does again.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Listening {
++    open: bool,
++    packets: u64,
++    /// When the input opened or the last packet was seen collected.
++    since: u64,
++}
++
++impl Listening {
++    /// In thousandths of the counter's rate: half a second.
++    const LAPSE: u64 = 500;
++
++    /// `now` counts at `hz`; `packets` is the input's own count.
++    pub fn observe(&mut self, open: bool, packets: u64, now: u64, hz: u64) -> bool {
++        if (open && !self.open) || packets != self.packets {
++            self.since = now;
++        }
++        (self.open, self.packets) = (open, packets);
++        open && now.wrapping_sub(self.since) < hz / 1000 * Self::LAPSE
++    }
++}
++
+ /// Why a host output's format is not played.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Refusal {
+--- a/crates/stela-driver-audio/src/acp63/tests/acp70_feed.rs	1969-12-31 18:00:00
++++ b/crates/stela-driver-audio/src/acp63/tests/acp70_feed.rs	2026-12-26 03:48:40
+@@ -0,0 +1,236 @@
++// SPDX-License-Identifier: GPL-2.0-only
++//! The capture feed: records only while its consumer has it open, leaves
++//! nothing captured in memory, and survives a late or failing turn.
++use super::*;
++use crate::acp70::{
++    self, LEGACY_ONLY_DMIC,
++    feed::{Feed, PERIOD_BYTES},
++};
++
++const PERIOD: usize = PERIOD_BYTES / 8;
++
++fn feed(source: &Source) -> (Feed<'_, Model, Time>, Arc<Mutex<Device>>) {
++    let (controller, device, _) = fixture70(0x71);
++    let Ok(feed) = Feed::new(controller, source) else {
++        panic!("the model admits a feed");
++    };
++    (feed, device)
++}
++
++/// Every word of the ring the device has mapped.
++fn ring(device: &Arc<Mutex<Device>>) -> Vec<i32> {
++    let device = device.lock().unwrap();
++    let translation = device.translation.as_ref().unwrap();
++    (0..translation.token.bytes)
++        .step_by(4)
++        .map(|offset| {
++            let pointer = translation.cpu.address(offset, 4).unwrap();
++            // SAFETY: the model's own live mapping, no concurrent writer.
++            unsafe { pointer.as_ptr().cast::<i32>().read_volatile() }
++        })
++        .collect()
++}
++
++fn started(device: &Arc<Mutex<Device>>) -> usize {
++    let device = device.lock().unwrap();
++    device.writes.iter().filter(|w| **w == (0x2c08, 1)).count()
++}
++
++#[test]
++fn nothing_is_recorded_until_the_consumer_opens_the_input() {
++    let source = Source::new();
++    let (mut feed, device) = feed(&source);
++    let mut frames = Vec::new();
++    for _ in 0..50 {
++        feed.service(false, &mut frames).unwrap();
++        device.lock().unwrap().advance(PERIOD);
++    }
++    assert!(frames.is_empty() && feed.idle() && !feed.recording());
++    assert_eq!(started(&device), 0);
++    assert!(!device.lock().unwrap().master);
++    assert!(ring(&device).iter().all(|word| *word == 0));
++}
++
++#[test]
++fn an_open_input_gets_the_samples_in_order_and_a_close_zeroes_the_ring() {
++    let source = Source::new();
++    let (mut feed, device) = feed(&source);
++    let mut frames = Vec::new();
++    let mut at = 0u64;
++    for _ in 0..2 {
++        feed.service(true, &mut frames).unwrap();
++        assert!(feed.recording() && !feed.idle());
++        frames.clear();
++        let first = at;
++        for _ in 0..10 {
++            device.lock().unwrap().advance(PERIOD);
++            at += PERIOD as u64;
++            feed.service(true, &mut frames).unwrap();
++        }
++        assert_eq!(frames.len(), 10 * PERIOD);
++        for (n, frame) in frames.iter().enumerate() {
++            let n = first + n as u64;
++            assert_eq!(*frame, [sample(n, 0), sample(n, 1)], "frame {n}");
++        }
++        assert!(ring(&device).iter().any(|word| *word != 0));
++        frames.clear();
++        feed.service(false, &mut frames).unwrap();
++        assert!(frames.is_empty() && feed.idle() && !feed.recording());
++        assert!(ring(&device).iter().all(|word| *word == 0));
++        // The stopped engine moves nothing.
++        device.lock().unwrap().advance(PERIOD);
++        assert!(ring(&device).iter().all(|word| *word == 0));
++    }
++    assert_eq!(started(&device), 2);
++    assert_eq!(feed.counters().starts, 2);
++    assert_eq!(feed.counters().faults, 0);
++}
++
++#[test]
++fn a_turn_later_than_the_ring_restarts_without_a_fault() {
++    let source = Source::new();
++    let (mut feed, device) = feed(&source);
++    let mut frames = Vec::new();
++    feed.service(true, &mut frames).unwrap();
++    device.lock().unwrap().advance(4 * PERIOD);
++    feed.service(true, &mut frames).unwrap();
++    assert!(frames.is_empty(), "a lapped ring's sound is not delivered");
++    assert!(feed.recording());
++    let first = device.lock().unwrap().frames;
++    device.lock().unwrap().advance(2 * PERIOD);
++    feed.service(true, &mut frames).unwrap();
++    assert_eq!(frames.len(), 2 * PERIOD);
++    assert_eq!(frames[0], [sample(first, 0), sample(first, 1)]);
++    let counters = feed.counters();
++    assert_eq!((counters.late, counters.faults), (1, 0));
++}
++
++#[test]
++fn a_fault_resets_the_block_and_repeated_faults_end_the_feed() {
++    let source = Source::new();
++    let (mut feed, device) = feed(&source);
++    let mut frames = Vec::new();
++    feed.service(true, &mut frames).unwrap();
++    device.lock().unwrap().lost_read = Some(0x2c10);
++    assert_eq!(
++        feed.service(true, &mut frames),
++        Err(Error::RegisterUnavailable(0x2c10))
++    );
++    assert!(!feed.recording() && feed.ended().is_none());
++    // The reset let the old ring go and a new one is published.
++    assert_eq!(source.drops.load(Ordering::Relaxed), 1);
++    feed.service(true, &mut frames).unwrap();
++    device.lock().unwrap().advance(PERIOD);
++    feed.service(true, &mut frames).unwrap();
++    assert_eq!(frames.len(), PERIOD);
++
++    device.lock().unwrap().start_never = true;
++    frames.clear();
++    feed.service(false, &mut frames).unwrap();
++    for _ in 0..3 {
++        assert!(feed.service(true, &mut frames).is_err());
++    }
++    assert_eq!(feed.ended(), Some(Error::Timeout(Phase::DmaStart)));
++    let writes = device.lock().unwrap().writes.len();
++    feed.service(true, &mut frames).unwrap();
++    assert!(frames.is_empty() && feed.idle());
++    assert_eq!(device.lock().unwrap().writes.len(), writes);
++}
++
++/// The engine's own DMA error stays latched over the reset, as the shared
++/// owner keeps it: the block is shut down for the boot.
++#[test]
++fn a_latched_dma_error_ends_the_feed_at_once() {
++    let source = Source::new();
++    let (mut feed, device) = feed(&source);
++    let mut frames = Vec::new();
++    feed.service(true, &mut frames).unwrap();
++    device.lock().unwrap().words[0x1a0c / 4] |= 1 << 29;
++    assert!(feed.service(true, &mut frames).is_err());
++    assert!(matches!(feed.ended(), Some(Error::DmaFault(_))));
++    assert!(frames.is_empty() && !feed.recording() && feed.idle());
++    assert_eq!(source.drops.load(Ordering::Relaxed), 1);
++    assert!(!device.lock().unwrap().master);
++}
++
++#[test]
++fn only_the_dmic_only_selector_passes_the_board_s_claim() {
++    for selector in [
++        None,
++        Some(0),
++        Some(2),
++        Some(4),
++        Some(8),
++        Some(0x10),
++        Some(0x18),
++    ] {
++        let device = Arc::new(Mutex::new(Device::new(0x71)));
++        let clock = device.lock().unwrap().clock.clone();
++        let mut config = config();
++        config.acp_config = selector;
++        // SAFETY: the isolated model, as for `fixture70`.
++        let claimed = unsafe {
++            acp70::Controller::claim_dmic_only(
++                Model(device.clone()),
++                Time(clock),
++                config,
++                Arc::new(Domain(device.clone())),
++            )
++        };
++        assert_eq!(claimed.is_ok(), selector == Some(LEGACY_ONLY_DMIC));
++        assert!(device.lock().unwrap().writes.is_empty());
++    }
++    // The other conditions stay: no microphone child, or `_WOV` of zero.
++    for absent in [true, false] {
++        let device = Arc::new(Mutex::new(Device::new(0x71)));
++        let clock = device.lock().unwrap().clock.clone();
++        let mut config = config();
++        config.acp_config = Some(LEGACY_ONLY_DMIC);
++        if absent {
++            config.child = None;
++        } else {
++            config.wov = WovObservation::Value(0);
++        }
++        // SAFETY: as above.
++        let claimed = unsafe {
++            acp70::Controller::claim_dmic_only(
++                Model(device.clone()),
++                Time(clock),
++                config,
++                Arc::new(Domain(device.clone())),
++            )
++        };
++        assert!(matches!(claimed, Err(Error::MicrophoneAbsent)));
++    }
++}
++
++#[test]
++fn an_inherited_engine_is_reset_before_the_claim() {
++    let device = Arc::new(Mutex::new(Device::new(0x71)));
++    let time = Time(device.lock().unwrap().clock.clone());
++    {
++        let mut device = device.lock().unwrap();
++        device.words[0x2c04 / 4] = 1;
++        device.words[0x2c08 / 4] = 2;
++        device.words[0x1a0c / 4] = 1 << 29;
++    }
++    let mut registers = Model(device.clone());
++    // SAFETY: the isolated model, whose Bus Master is clear.
++    unsafe { acp70::stop_inherited(&mut registers, &time) }.unwrap();
++    {
++        let device = device.lock().unwrap();
++        assert_eq!(device.words[0x2c04 / 4], 0);
++        assert_eq!(device.words[0x2c08 / 4], 0);
++        assert_eq!(device.words[0x1a0c / 4], 0);
++        assert!(!device.master);
++        // Powered before anything else is touched.
++        assert_eq!(device.writes[0], (0x1024, 0x1f));
++        assert_eq!(device.resets, 1);
++    }
++    device.lock().unwrap().reset_never = true;
++    // SAFETY: as above.
++    assert!(matches!(
++        unsafe { acp70::stop_inherited(&mut registers, &time) },
++        Err(Error::Timeout(Phase::ResetClear))
++    ));
++}
+--- a/crates/stela-driver-audio/src/acp63/tests.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-audio/src/acp63/tests.rs	2026-12-26 03:02:38
+@@ -244,6 +244,7 @@
+ 
+ mod acp63_retirement;
+ mod acp70_admission;
++mod acp70_feed;
+ mod acp70_power;
+ mod admission;
+ mod cache_lifecycle;
+--- a/crates/stela-driver-audio/src/acp70/feed.rs	1969-12-31 18:00:00
++++ b/crates/stela-driver-audio/src/acp70/feed.rs	2026-12-26 04:02:33
+@@ -0,0 +1,168 @@
++// SPDX-License-Identifier: GPL-2.0-only
++//! The internal microphone for a consumer that opens and closes it: the
++//! engine records only between an open and a close, and a close zeroes the
++//! DMA ring and the copy buffer. Sound is never logged or kept: a frame
++//! exists in the ring, in the copy buffer and in the caller's vector.
++use super::{CAPTURE_FORMAT, Controller, Error, Registers, State};
++use crate::bus::{dma::memory::PageSource, i2c::Timer};
++use alloc::{vec, vec::Vec};
++
++/// One period of the four: 1024 frames, 21.3 ms, the largest the engine's
++/// ring admits, so a caller may be 64 ms late between two services.
++pub const PERIOD_BYTES: usize = 8192;
++const RING_BYTES: u64 = PERIOD_BYTES as u64 * 4;
++/// The most frames one service appends.
++pub const RING_FRAMES: usize = RING_BYTES as usize / 8;
++/// Faults in a row, without a period between them, that end the feed.
++const MAX_FAULTS: u8 = 3;
++
++/// Counters for the owner's diagnostics; none holds sound.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Counters {
++    pub starts: u64,
++    pub frames: u64,
++    /// Restarts because the caller came after the ring had wrapped.
++    pub late: u64,
++    /// Whole-block resets after an engine or register fault.
++    pub faults: u64,
++}
++
++pub struct Feed<'a, R: Registers, T: Timer> {
++    controller: Controller<R, T>,
++    pages: &'a dyn PageSource,
++    period: Vec<u8>,
++    consumed: u64,
++    faults: u8,
++    /// The fault that ended the feed.
++    ended: Option<Error>,
++    counters: Counters,
++}
++
++impl<'a, R: Registers, T: Timer> Feed<'a, R, T> {
++    /// Bring the block up and publish its ring, without recording. A
++    /// refusal returns the controller, which may keep a published ring.
++    #[expect(
++        clippy::result_large_err,
++        reason = "a refusal returns the owner of the hardware without allocating"
++    )]
++    pub fn new(
++        mut controller: Controller<R, T>,
++        pages: &'a dyn PageSource,
++    ) -> Result<Self, (Error, Controller<R, T>)> {
++        let ready = controller
++            .initialize()
++            .and_then(|()| controller.prepare_capture(pages, CAPTURE_FORMAT, PERIOD_BYTES));
++        match ready {
++            Ok(()) => Ok(Self {
++                controller,
++                pages,
++                period: vec![0; PERIOD_BYTES],
++                consumed: 0,
++                faults: 0,
++                ended: None,
++                counters: Counters::default(),
++            }),
++            Err(error) => Err((error, controller)),
++        }
++    }
++
++    pub fn recording(&self) -> bool {
++        self.controller.state() == State::Running
++    }
++
++    /// Whether a service with the input closed has anything left to do.
++    pub fn idle(&self) -> bool {
++        self.ended.is_some() || matches!(self.controller.state(), State::Prepared | State::Stopped)
++    }
++
++    pub fn counters(&self) -> Counters {
++        self.counters
++    }
++
++    /// Why the feed gives no more sound, once it does.
++    pub fn ended(&self) -> Option<Error> {
++        self.ended
++    }
++
++    /// One turn: record while `open`, appending what completed to `frames`,
++    /// MSB-aligned; stop and clear otherwise. An error is a fault the feed
++    /// recovered from, or, with [`Self::ended`], the one that ended it.
++    pub fn service(&mut self, open: bool, frames: &mut Vec<[i32; 2]>) -> Result<(), Error> {
++        if self.ended.is_some() {
++            return Ok(());
++        }
++        let result = if open {
++            self.record(frames)
++        } else {
++            self.close()
++        };
++        if let Err(error) = result {
++            self.period.fill(0);
++            self.recover(error);
++            return Err(error);
++        }
++        Ok(())
++    }
++
++    fn close(&mut self) -> Result<(), Error> {
++        if self.recording() {
++            self.controller.stop()?;
++            self.controller.clear_stopped_ring()?;
++        }
++        self.period.fill(0);
++        Ok(())
++    }
++
++    fn start(&mut self) -> Result<(), Error> {
++        self.controller.start()?;
++        self.consumed = 0;
++        self.counters.starts += 1;
++        Ok(())
++    }
++
++    fn record(&mut self, frames: &mut Vec<[i32; 2]>) -> Result<(), Error> {
++        if !self.recording() {
++            return self.start();
++        }
++        // Lapped: what the ring holds is torn, so it restarts empty. Asked
++        // before the copy, whose own check would fault the engine.
++        if self.controller.position()?.bytes - self.consumed >= RING_BYTES {
++            self.close()?;
++            self.counters.late += 1;
++            return self.start();
++        }
++        while let Some(copied) = self.controller.capture_period(&mut self.period)? {
++            self.consumed += PERIOD_BYTES as u64;
++            self.faults = 0;
++            self.counters.frames += copied.frames as u64;
++            let (words, _) = self.period.as_chunks::<4>();
++            frames.extend(
++                words
++                    .as_chunks::<2>()
++                    .0
++                    .iter()
++                    .map(|pair| pair.map(i32::from_le_bytes)),
++            );
++        }
++        self.period.fill(0);
++        Ok(())
++    }
++
++    /// Reset the block, which ends recording and zeroes the ring, and
++    /// publish a new ring for the next turn; at the last fault, shut down.
++    fn recover(&mut self, error: Error) {
++        self.counters.faults += 1;
++        self.faults += 1;
++        let again = self.faults < MAX_FAULTS
++            && self.controller.initialize().is_ok()
++            && self
++                .controller
++                .prepare_capture(self.pages, CAPTURE_FORMAT, PERIOD_BYTES)
++                .is_ok();
++        if !again {
++            // A refused shutdown keeps the ring and the owners.
++            let _ = self.controller.shutdown();
++            self.ended = Some(error);
++        }
++    }
++}
+--- a/crates/stela-driver-audio/src/acp70.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-audio/src/acp70.rs	2026-12-26 03:11:30
+@@ -17,6 +17,7 @@
+ pub use super::acp63::{Config, DmicChild, SoundWireOwnership, WovObservation};
+ use crate::bus::{dma::mapping::DmaDomain, i2c::Timer};
+ use alloc::sync::Arc;
++pub mod feed;
+ pub mod pci;
+ mod registers;
+ use registers::*;
+@@ -87,6 +88,68 @@
+     }
+ }
+ 
++/// `FLAG_AMD_LEGACY_ONLY_DMIC` (sound/soc/amd/mach-config.h), what
++/// `snd_amd_acp_find_config` answers for ACP 7.x when the firmware has no
++/// `acp-audio-config-flag`.
++pub const LEGACY_ONLY_DMIC: u32 = 1 << 4;
++
++/// End what an earlier owner left running, before this function's first DMA
++/// domain: power the block, reset it whole and see both engines off. Power
++/// comes first, as a gated block's other registers do not answer.
++///
++/// # Safety
++/// `registers` is the BAR0 of an ACP 7.0-7.2 function in D0 that the caller
++/// owns alone, with Bus Master clear and kept clear.
++pub unsafe fn stop_inherited<R: Registers, T: Timer>(
++    registers: &mut R,
++    timer: &T,
++) -> Result<(), Error> {
++    use super::acp_pdm::access::{Deadline, phase_read, wait};
++    use super::acp_pdm::registers::{CONTROL, DMA_ENABLE, PDM_ENABLE, RESET, RESET_ACK};
++    let deadline = |phase| Deadline::new(phase, timer.now_us(), Ps70::POWER_TIMEOUT_US);
++    let power = deadline(Phase::PowerOn);
++    if phase_read(registers, timer, POWER_STATUS, power)? != 0 {
++        registers.write32(POWER_CONTROL, POWER_ON_REQUEST);
++        wait(registers, timer, POWER_STATUS, power, |value| value == 0)?;
++    }
++    Ps70::exclusive(registers)?;
++    registers.write32(CONTROL, 1);
++    let assert = deadline(Phase::ResetAssert);
++    registers.write32(RESET, 1);
++    wait(registers, timer, RESET, assert, |value| {
++        value & RESET_ACK != 0
++    })?;
++    let clear = deadline(Phase::ResetClear);
++    registers.write32(RESET, 0);
++    wait(registers, timer, RESET, clear, |value| value == 0)?;
++    for engine in [DMA_ENABLE, PDM_ENABLE] {
++        if phase_read(registers, timer, engine, clear)? != 0 {
++            return Err(Error::RegisterRejected(engine));
++        }
++    }
++    // An error the earlier owner left latched is not this one's.
++    registers.write32(IRQ_STATUS, u32::MAX);
++    Ok(())
++}
++
++/// Whether [`Controller::claim_dmic_only`] admits `config`.
++pub fn admits_dmic_only(config: &Config) -> Result<(), Error> {
++    dmic_only(*config).map(|_| ())
++}
++
++/// `config` for the dedicated engine, from a DMIC-only selector alone.
++fn dmic_only(config: Config) -> Result<Config, Error> {
++    if config.acp_config != Some(LEGACY_ONLY_DMIC) {
++        return Err(Error::Ownership);
++    }
++    let config = Config {
++        acp_config: Some(0),
++        ..config
++    };
++    config.direct()?;
++    Ok(config)
++}
++
+ pub type Controller<R, T> = acp_pdm::Controller<R, T, Ps70>;
+ impl<R: Registers, T: Timer> acp_pdm::Controller<R, T, Ps70> {
+     /// Claim the exact direct-PS function without hardware effects.
+@@ -109,6 +172,26 @@
+         domain: Arc<dyn DmaDomain>,
+     ) -> Result<Self, Error> {
+         Self::claim_profile(registers, timer, config.direct()?, domain)
++    }
++    /// [`Self::claim`] on a board whose selector is [`LEGACY_ONLY_DMIC`].
++    /// Linux drives such a board's microphones through its generic ACP
++    /// driver (sound/soc/amd/acp/{acp70,acp-pdm}.c) and not the dedicated
++    /// one this file adapts. The selector picks the driver; the block, its
++    /// PDM engine and its registers are the same revision's, and the two
++    /// differ in where they put the page table and the ring's window.
++    ///
++    /// # Safety
++    /// As for [`Self::claim`], and the caller names one board whose
++    /// firmware it knows, never every board with this selector.
++    pub unsafe fn claim_dmic_only(
++        registers: R,
++        timer: T,
++        config: Config,
++        domain: Arc<dyn DmaDomain>,
++    ) -> Result<Self, Error> {
++        let config = dmic_only(config)?;
++        // SAFETY: the caller's contract, which includes `claim`'s.
++        unsafe { Self::claim(registers, timer, config, domain) }
+     }
+     /// Copy one source-completed period using the coherent
+     /// domain, with pre/post-copy overrun checks. Discard destination on error.
+--- a/crates/stela-driver-audio/src/acp_pdm.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-audio/src/acp_pdm.rs	2026-12-26 03:01:41
+@@ -164,6 +164,22 @@
+     consumed: u64,
+ }
+ 
++impl Capture {
++    /// Zero every byte of the ring's pages.
++    ///
++    /// # Safety
++    /// The device is stopped and its posted writes completed.
++    unsafe fn scrub(&self) -> Result<(), Error> {
++        for offset in (0..self.dma.bytes()).step_by(4) {
++            let pointer = self.cpu.address(offset, 4).map_err(Error::Memory)?;
++            // SAFETY: in bounds and aligned in this ring's own mapping,
++            // which no device writes any more.
++            unsafe { pointer.as_ptr().cast::<u32>().write_volatile(0) };
++        }
++        Ok(())
++    }
++}
++
+ impl Drop for Capture {
+     fn drop(&mut self) {
+         if !self.published && self.dma.address().is_ok() {
+@@ -819,6 +835,30 @@
+         });
+         self.finish(result)
+     }
++    /// Zero the acknowledged stopped ring, so nothing captured outlives its
++    /// stream in memory. The next start hands the ring back to the device.
++    pub fn clear_stopped_ring(&mut self) -> Result<(), Error> {
++        self.usable()?;
++        if self.state == State::Running {
++            return Err(Error::Busy);
++        }
++        if self.state != State::Stopped {
++            return Err(Error::NotPrepared);
++        }
++        let result = self.ring_authority().and_then(|()| {
++            if self.read(DMA_ENABLE)? != 0 || self.read(PDM_ENABLE)? != 0 {
++                return Err(Error::AuthorityChanged);
++            }
++            self.drain_stopped_domain()?;
++            let capture = self.capture.as_ref().ok_or(Error::NotPrepared)?;
++            // SAFETY: as in `copy_stopped_ring`: stop, PDM disable and the
++            // domain's posted writes were acknowledged above.
++            unsafe { capture.dma.sync_for_cpu(0..capture.dma.bytes()) }.map_err(Error::Dma)?;
++            // SAFETY: the CPU owns the whole stopped ring.
++            unsafe { capture.scrub() }
++        });
++        self.finish(result)
++    }
+     fn stop_inner(&mut self) -> Result<(), Error> {
+         self.pci_authority()?;
+         P::exclusive(&mut self.registers)?;
+@@ -992,6 +1032,12 @@
+             .is_some_and(|capture| capture.published)
+         {
+             self.drain_stopped_domain()?;
++        }
++        if let Some(capture) = self.capture.as_ref() {
++            // The pages go back to their source without what was captured.
++            // SAFETY: the callers' whole-function reset with Bus Master
++            // clear, then the drain above.
++            unsafe { capture.scrub() }?;
+         }
+         if let Some(capture) = self.capture.as_mut() {
+             // SAFETY: callers first acknowledge whole-function reset,
+--- a/crates/stela-drivers/src/probe/native/acp/tests.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/probe/native/acp/tests.rs	2026-12-26 03:48:40
+@@ -0,0 +1,196 @@
++//! The admission of the one laptop's microphones: its function, its board
++//! and its ACPI description, each changed in turn.
++use super::*;
++use crate::{
++    bus::pci::ConfigError,
++    platform::acpi::{
++        Mode,
++        test_support::{
++            TEST_SERIAL,
++            aml::{buffer, device, integer, method, named, package_of, ret, scope, string},
++            dsdt_fixture,
++        },
++    },
++};
++use alloc::{vec, vec::Vec};
++extern crate std;
++
++struct Words([u32; 64]);
++impl ConfigSpace for Words {
++    fn read32(&self, offset: u16) -> Result<u32, ConfigError> {
++        Ok(self.0[usize::from(offset / 4)])
++    }
++    fn read8(&self, offset: u16) -> Result<u8, ConfigError> {
++        Ok((self.read32(offset & !3)? >> (8 * (offset & 3))) as u8)
++    }
++    fn read16(&self, offset: u16) -> Result<u16, ConfigError> {
++        Ok((self.read32(offset & !3)? >> (8 * (offset & 3))) as u16)
++    }
++    fn write8(&mut self, _: u16, _: u8) -> Result<(), ConfigError> {
++        panic!("identifying a function writes nothing");
++    }
++    fn write16(&mut self, _: u16, _: u16) -> Result<(), ConfigError> {
++        panic!("identifying a function writes nothing");
++    }
++    fn write32(&mut self, _: u16, _: u32) -> Result<(), ConfigError> {
++        panic!("identifying a function writes nothing");
++    }
++}
++
++fn function(change: Option<(usize, u32)>) -> Words {
++    let mut words = [0; 64];
++    for (offset, word) in FUNCTION {
++        words[usize::from(offset / 4)] = word;
++    }
++    if let Some((index, word)) = change {
++        words[index] = word;
++    }
++    Words(words)
++}
++
++#[test]
++fn only_this_laptop_s_function_and_board_are_candidates() {
++    assert!(known_function(&function(None)));
++    for change in [
++        (0, 0x15e3_1022),
++        (2, 0x0480_0070),
++        (2, 0x0480_0063),
++        (2, 0x0403_0071),
++        (11, 0x38c5_17aa),
++        (11, 0x38c4_1043),
++    ] {
++        assert!(!known_function(&function(Some(change))), "{change:x?}");
++    }
++    let board = |vendor: &'static [u8], product: &'static [u8]| SystemIdentity {
++        system_vendor: Observation::Value(vendor),
++        product_name: Observation::Value(product),
++        ..SystemIdentity::default()
++    };
++    assert!(known_board(&board(b"LENOVO", b"83JR")));
++    assert!(!known_board(&board(b"LENOVO", b"83W5")));
++    assert!(!known_board(&board(b"ASUS", b"83JR")));
++    assert!(!known_board(&SystemIdentity::default()));
++}
++
++/// A `_DSD` of integer device properties.
++fn properties(pairs: &[(&str, u64)]) -> Vec<u8> {
++    const DEVICE_PROPERTIES: [u8; 16] = [
++        0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3,
++        0x01,
++    ];
++    let set: Vec<_> = pairs
++        .iter()
++        .map(|(name, value)| package_of(&[string(name), integer(*value)]))
++        .collect();
++    named(
++        "_DSD",
++        &package_of(&[buffer(&DEVICE_PROPERTIES), package_of(&set)]),
++    )
++}
++
++/// The laptop's ACP device as its SSDT describes it, with what each case
++/// changes.
++struct Tables {
++    wov: Option<u64>,
++    kind: Option<u64>,
++    flag: Option<u64>,
++    managers: bool,
++}
++
++const LAPTOP: Tables = Tables {
++    wov: Some(1),
++    kind: Some(2),
++    flag: None,
++    managers: false,
++};
++
++fn read(tables: &Tables) -> Config {
++    let _serial = TEST_SERIAL
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    let mut own = vec![("acp-audio-zsc-enable", 1)];
++    own.extend(tables.flag.map(|flag| ("acp-audio-config-flag", flag)));
++    let mut body = [named("_ADR", &integer(5)), properties(&own)].concat();
++    if let Some(wov) = tables.wov {
++        body.extend(method("_WOV", 0, &ret(&integer(wov))));
++    }
++    body.extend(device("HDA0", &named("_ADR", &integer(1))));
++    if let Some(kind) = tables.kind {
++        let dmic = [
++            named("_ADR", &integer(2)),
++            properties(&[("acp-audio-device-type", kind)]),
++        ];
++        body.extend(device("PDMC", &dmic.concat()));
++    }
++    let mut manager = named("_ADR", &integer(5));
++    if tables.managers {
++        manager.extend(properties(&[("mipi-sdw-manager-list", 1)]));
++    }
++    body.extend(device("SDWC", &manager));
++    let services = dsdt_fixture(&scope("\\_SB_", &device("ACP_", &body)));
++    // SAFETY: the serialized fixture hands its whole provider to this one
++    // session, which outlives its handles.
++    let session = unsafe { Session::start(services, Mode::InterpreterOnly) }.unwrap();
++    let companion = session
++        .all_devices()
++        .unwrap()
++        .into_iter()
++        .find(|device| device.path().is_ok_and(|path| path.ends_with("ACP_")))
++        .unwrap();
++    described(&session, companion).unwrap()
++}
++
++#[test]
++fn the_laptop_s_tables_describe_microphones() {
++    let config = read(&LAPTOP);
++    assert_eq!(
++        config.child,
++        Some(DmicChild {
++            address: 2,
++            audio_device_type: 2
++        })
++    );
++    assert_eq!(config.wov, WovObservation::Value(1));
++    assert_eq!(config.acp_config, Some(LEGACY_ONLY_DMIC));
++    assert_eq!(config.soundwire, SoundWireOwnership::EnumeratedAbsent);
++    acp70::admits_dmic_only(&config).unwrap();
++}
++
++#[test]
++fn tables_that_deny_a_microphone_or_name_another_driver_are_refused() {
++    for tables in [
++        Tables {
++            wov: Some(0),
++            ..LAPTOP
++        },
++        Tables {
++            kind: None,
++            ..LAPTOP
++        },
++        Tables {
++            kind: Some(1),
++            ..LAPTOP
++        },
++        Tables {
++            flag: Some(0),
++            ..LAPTOP
++        },
++        Tables {
++            flag: Some(2),
++            ..LAPTOP
++        },
++        Tables {
++            managers: true,
++            ..LAPTOP
++        },
++    ] {
++        assert!(acp70::admits_dmic_only(&read(&tables)).is_err());
++    }
++    // Without a `_WOV` Linux goes by the child alone.
++    let config = read(&Tables {
++        wov: None,
++        ..LAPTOP
++    });
++    assert_eq!(config.wov, WovObservation::EvaluatedFailure);
++    acp70::admits_dmic_only(&config).unwrap();
++}
+--- a/crates/stela-drivers/src/probe/native/acp.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/probe/native/acp.rs	2026-12-26 03:48:40
+@@ -0,0 +1,261 @@
++//! The internal microphones of one laptop, the Lenovo 83JR, on its AMD
++//! audio coprocessor (1022:15e2 revision 71). The function's ID says
++//! nothing about a microphone and its firmware's word is wrong on some
++//! boards, so only this board's function, subsystem and SMBIOS names are
++//! admitted ([`candidate`]), and then only with what Linux asks of its ACPI
++//! companion (`snd_amd_acp_find_config`, sound/soc/amd/acp-config.c;
++//! `check_acp_pdm`, sound/soc/amd/acp/acp-pci.c): a child at `_ADR` 2 of
++//! `acp-audio-device-type` 2, and a `_WOV` that is not zero.
++use super::{Bridge, Error, Failure, NativeServices, ServiceError, companion, integer, keep_error};
++use crate::{
++    Clock,
++    audio::{
++        self,
++        acp70::{
++            self, Config, Controller, DmicChild, LEGACY_ONLY_DMIC, Ownership, SoundWireOwnership,
++            WovObservation, feed::Feed, pci::NativeRegisters,
++        },
++    },
++    bus::{
++        dma::memory::{CacheAttribute, MemoryError, PageGeometry, PageSource, PinnedPages},
++        mmio::owned::Mapping,
++        pci::{Address, ConfigSpace, Function, power, regs, requester::preparation::Attachment},
++    },
++    firmware::smbios::{self, Observation, SystemIdentity},
++    platform::acpi::{Handle, Session, Value},
++};
++use alloc::{boxed::Box, rc::Rc, string::String};
++
++/// The PCI words that name the function: ID, class with revision, and
++/// subsystem.
++const FUNCTION: [(u16, u32); 3] = [
++    (0x00, 0x15e2_1022),
++    (0x08, 0x0480_0071),
++    (0x2c, 0x38c4_17aa),
++];
++
++/// The host's internal microphones, recording only while served as open.
++pub struct Microphone {
++    pub location: String,
++    pub feed: Feed<'static, NativeRegisters, audio::Timing<Clock>>,
++    /// The function's DMA domain, kept as long as its ring.
++    _attachment: Attachment,
++}
++
++/// Whether `function` is this driver's one device, in its one laptop.
++pub(in crate::probe) fn candidate<C: ConfigSpace>(
++    function: &mut Function<C>,
++    firmware: &'static dyn crate::firmware::Provider,
++) -> bool {
++    (function.vendor, function.device) == (0x1022, 0x15e2)
++        && known_function(function.config())
++        && smbios::load(firmware).is_ok_and(|snapshot| known_board(&snapshot.identity))
++}
++
++fn known_function<C: ConfigSpace + ?Sized>(config: &C) -> bool {
++    FUNCTION
++        .iter()
++        .all(|&(offset, word)| config.read32(offset) == Ok(word))
++}
++
++fn known_board(board: &SystemIdentity<'_>) -> bool {
++    matches!(board.system_vendor, Observation::Value(b"LENOVO"))
++        && matches!(board.product_name, Observation::Value(b"83JR"))
++}
++
++/// What the function's ACPI companion says, as Linux reads it.
++fn described(session: &Session, companion: Handle<'_>) -> Option<Config> {
++    let path = companion.path().ok()?;
++    let devices = session.all_devices().ok()?;
++    let child = |address: u64| {
++        devices.iter().copied().find(|device| {
++            device
++                .path()
++                .is_ok_and(|own| own.rsplit_once('.').is_some_and(|(up, _)| up == path))
++                && integer(*device, "_ADR") == Some(address)
++        })
++    };
++    let kind = child(2).and_then(|dmic| dmic.property("acp-audio-device-type").ok()?);
++    // The generic SoundWire child is listed on every such board; it holds
++    // managers only with these properties (drivers/soundwire/amd_init.c).
++    let soundwire = child(5).is_none_or(|manager| {
++        ["mipi-sdw-manager-list", "mipi-sdw-master-count"]
++            .iter()
++            .all(|name| matches!(manager.property(name), Ok(None)))
++    });
++    Some(Config {
++        ownership: Ownership::ExclusiveDirect,
++        acp_config: match companion.property("acp-audio-config-flag") {
++            Ok(Some(Value::Integer(flag))) => u32::try_from(flag).ok(),
++            Ok(_) => Some(LEGACY_ONLY_DMIC),
++            Err(_) => None,
++        },
++        child: match kind {
++            Some(Value::Integer(audio_device_type)) => Some(DmicChild {
++                address: 2,
++                audio_device_type,
++            }),
++            _ => None,
++        },
++        wov: integer(companion, "_WOV")
++            .map_or(WovObservation::EvaluatedFailure, WovObservation::Value),
++        soundwire: if soundwire {
++            SoundWireOwnership::EnumeratedAbsent
++        } else {
++            SoundWireOwnership::ActiveOrUnknown
++        },
++        // Linux sets no wider DMA mask for this driver.
++        dma_address_bits: 32,
++        // `pdm_gain`'s default.
++        gain: 3,
++    })
++}
++
++/// Pages the engine's 32-bit addresses reach.
++struct Low(&'static dyn PageSource);
++impl PageSource for Low {
++    fn page_geometry(&self) -> Result<PageGeometry, MemoryError> {
++        self.0.page_geometry()
++    }
++    fn allocate(
++        &self,
++        bytes: usize,
++        alignment: usize,
++        attribute: CacheAttribute,
++    ) -> Result<PinnedPages, MemoryError> {
++        self.0.allocate_below(bytes, alignment, attribute, 1 << 32)
++    }
++}
++
++/// BAR0 before the driver's own provider can hold it.
++struct Cold<'a>(&'a Mapping);
++impl acp70::Registers for Cold<'_> {
++    fn region_bytes(&self) -> usize {
++        self.0.bytes().unwrap_or(0)
++    }
++    fn identity(&mut self) -> Result<acp70::Identity, acp70::Error> {
++        Err(acp70::Error::PciAuthority)
++    }
++    fn set_bus_master(&mut self, _: bool) -> Result<(), acp70::Error> {
++        Err(acp70::Error::PciAuthority)
++    }
++    fn read32(&mut self, offset: usize) -> u32 {
++        self.0.read32(offset).unwrap_or(u32::MAX)
++    }
++    fn write32(&mut self, offset: usize, value: u32) {
++        let _ = self.0.write32(offset, value);
++    }
++}
++
++/// D0, memory decode on, INTx off: the feed is polled.
++#[expect(
++    clippy::result_large_err,
++    reason = "The probe's shared error keeps the exact PCI cause, as the other attaches' do"
++)]
++fn enable<C: ConfigSpace>(
++    function: &mut Function<C>,
++    minimum: &dyn power::Timer,
++) -> Result<(), Error> {
++    function.power_up(minimum)?;
++    let config = function.config();
++    let command = config.read16(regs::COMMAND)?;
++    if command == u16::MAX {
++        return Err(Error::Acp(acp70::Error::PciAuthority));
++    }
++    config.write16(
++        regs::COMMAND,
++        command | regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE,
++    )?;
++    Ok(())
++}
++
++/// Attach the microphones at `address`, ready but not recording. The ACPI
++/// conditions are asked before the function is touched.
++///
++/// # Safety
++/// [`NativeServices`]' contract holds for `services`, and [`candidate`]
++/// admitted the function.
++#[expect(
++    clippy::result_large_err,
++    reason = "A failed attach hands back the owners that must outlive the device"
++)]
++pub(in crate::probe) unsafe fn attach(
++    services: &dyn NativeServices,
++    address: Address,
++    bridges: &[Bridge],
++    clock: Clock,
++    minimum: Rc<dyn power::Timer>,
++) -> Result<Microphone, Failure> {
++    let refused = |error: acp70::Error| (Error::Acp(error), None);
++    let config = services
++        .acpi()
++        .and_then(|session| described(session, companion(session, address, bridges)?))
++        .ok_or_else(|| refused(acp70::Error::MicrophoneAbsent))?;
++    acp70::admits_dmic_only(&config).map_err(refused)?;
++    let mut requester = services
++        .prepare_requester(address)
++        .map_err(|error| (Error::Native(error), None))?;
++    if let Err(error) = enable(requester.function_mut(), minimum.as_ref()) {
++        return Err(keep_error(error, requester));
++    }
++    let bars = match requester.function_mut().bars() {
++        Ok(bars) => bars,
++        Err(error) => return Err(keep_error(error, requester)),
++    };
++    let mapping = match super::map(services, address, &bars, 0) {
++        Ok(mapping) => mapping,
++        Err(error) => return Err(keep_error(Error::Native(error), requester)),
++    };
++    let timer = audio::Timing::new(clock, minimum);
++    // SAFETY: the mount parked the function with Bus Master clear, and the
++    // preparation's seal keeps it so; it is in D0 and this BAR0 its own.
++    if let Err(error) = unsafe { acp70::stop_inherited(&mut Cold(&mapping), &timer) } {
++        return Err(keep_error(Error::Acp(error), (requester, mapping)));
++    }
++    // SAFETY: the whole block was reset just above with Bus Master clear,
++    // and both PDM engines read back off; no Stela DMA, interrupt handler or
++    // work exists for the function yet. The mount's cold grant retired its
++    // firmware users, and INTx is disabled. The configuration, root and BAR
++    // stay kept in the receipt, its failure or the device.
++    let bound = match unsafe { requester.acknowledge_quiescence() }.finalize() {
++        Ok(bound) => bound,
++        Err(failure) => {
++            let error = Error::Preparation(failure.error);
++            return Err(keep_error(error, (failure, mapping)));
++        }
++    };
++    let attachment = bound.attachment;
++    let Some(bar) = bars[0] else {
++        let error = Error::Native(ServiceError::Refused("missing memory BAR"));
++        return Err(keep_error(error, (bound.requester, mapping, attachment)));
++    };
++    // SAFETY: `services` reserved and mapped this function's own BAR0; the
++    // engines are stopped and no other owner reaches either.
++    let registers = match unsafe { NativeRegisters::attach(bound.requester, mapping, bar) } {
++        Ok(registers) => registers,
++        Err(failure) => {
++            let error = Error::Acp(failure.error);
++            return Err(keep_error(error, (failure, attachment)));
++        }
++    };
++    // SAFETY: this function's own registers and domain; `described` read its
++    // companion, and the board is the one `candidate` names.
++    let claimed =
++        unsafe { Controller::claim_dmic_only(registers, timer, config, attachment.domain()) };
++    let controller = match claimed {
++        Ok(controller) => controller,
++        Err(error) => return Err(keep_error(Error::Acp(error), attachment)),
++    };
++    let pages: &'static Low = Box::leak(Box::new(Low(services.pages())));
++    match Feed::new(controller, pages) {
++        Ok(feed) => Ok(Microphone {
++            location: alloc::format!("{address}"),
++            feed,
++            _attachment: attachment,
++        }),
++        Err((error, controller)) => Err(keep_error(Error::Acp(error), (controller, attachment))),
++    }
++}
++
++#[cfg(test)]
++mod tests;
+--- a/crates/stela-drivers/src/probe/native.rs	2026-12-25 23:55:35
++++ b/crates/stela-drivers/src/probe/native.rs	2026-12-26 03:04:31
+@@ -43,6 +43,8 @@
+ use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
+ use core::{any::Any, cell::RefCell};
+ 
++#[cfg(feature = "native-acpi")]
++pub mod acp;
+ pub mod broadcom_wifi;
+ pub mod hda;
+ pub mod usb4;
+--- a/crates/stela-drivers/src/probe.rs	2026-12-25 23:54:05
++++ b/crates/stela-drivers/src/probe.rs	2026-12-26 03:04:31
+@@ -202,6 +202,8 @@
+     HdaPci(crate::audio::hda::pci::AttachError),
+     Hda(crate::audio::Error),
+     HdaNative(native::hda::RetirementError),
++    /// The internal microphones' AMD audio coprocessor.
++    Acp(crate::audio::acp70::Error),
+     Usb4(native::usb4::Refusal),
+     /// A driver here claimed the function and its start recorded no
+     /// device, no failure and no reason: the probe names it, so no claimed
+@@ -254,6 +256,7 @@
+             Self::HdaPci(error) => write!(f, "HD Audio PCI: {error:?}"),
+             Self::Hda(error) => write!(f, "HD Audio: {error:?}"),
+             Self::HdaNative(error) => write!(f, "HD Audio native: {error:?}"),
++            Self::Acp(error) => write!(f, "AMD ACP microphone: {error:?}"),
+             Self::Usb4(refusal) => write!(f, "USB4 host: {refusal}"),
+             Self::Unrecorded => {
+                 f.write_str("its driver started and recorded no device and no failure")
+@@ -1339,6 +1342,9 @@
+     pub ehci_hosts: Vec<usb::ehci::host::Shared>,
+     /// HD Audio controllers and their bound codecs.
+     pub hda_hosts: Vec<native::hda::Host>,
++    /// Internal microphones, attached and not recording ([`native::acp`]).
++    #[cfg(feature = "native-acpi")]
++    pub microphones: Vec<native::acp::Microphone>,
+     /// USB4/Thunderbolt hosts whose firmware connection manager answered.
+     pub usb4_hosts: Vec<native::usb4::Host>,
+     /// Native SDHCI socket owners, including empty/removable card sockets.
+@@ -1741,7 +1747,12 @@
+     /// How many outcomes the PCI functions' starts have recorded so far:
+     /// devices, hosts, failures and reasons.
+     fn recorded(&self) -> usize {
+-        self.disks.len()
++        #[cfg(feature = "native-acpi")]
++        let microphones = self.microphones.len();
++        #[cfg(not(feature = "native-acpi"))]
++        let microphones = 0;
++        microphones
++            + self.disks.len()
+             + self.gpus.len()
+             + self.inputs.len()
+             + self.audio.len()
+@@ -1806,7 +1817,7 @@
+             Error::IntelBluetooth(_) | Error::Bcm4377(_) => "Bluetooth",
+             Error::Sfh(_) | Error::SfhCold(_) | Error::Ish(_) | Error::IshCold(_) => "sensors",
+             Error::Ehci(_) => "USB",
+-            Error::HdaPci(_) | Error::Hda(_) | Error::HdaNative(_) => "audio",
++            Error::HdaPci(_) | Error::Hda(_) | Error::HdaNative(_) | Error::Acp(_) => "audio",
+             Error::Usb4(_) => "USB4",
+             _ => by_class,
+         }
+@@ -2820,6 +2831,24 @@
+                 smbus_functions.push(address);
+                 continue;
+             }
++            // One laptop's internal microphones; any other such function goes
++            // on as before.
++            #[cfg(feature = "native-acpi")]
++            if host_audio && native::acp::candidate(&mut function, firmware) {
++                // SAFETY: the caller grants `services`' contract, and this
++                // loop leaves `function` alone once it is claimed.
++                unsafe {
++                    attach_microphone(
++                        address,
++                        services,
++                        &minimum_result,
++                        &bridges,
++                        handoff.clock,
++                        &mut devices,
++                    )
++                };
++                continue;
++            }
+             if let Some(kind) = usb::handoff::Kind::of(function.class) {
+                 let inputs = UsbHandoff {
+                     handoff,
+@@ -3583,6 +3612,37 @@
+         )),
+     }
+     Some(function)
++}
++
++/// Attach the internal microphones at `address`, recording them or why not.
++///
++/// # Safety
++/// As for [`attach_native`]; [`native::acp::candidate`] admitted the
++/// function.
++#[cfg(feature = "native-acpi")]
++unsafe fn attach_microphone(
++    address: Address,
++    services: Option<&dyn NativeServices>,
++    minimum: &Result<Rc<dyn crate::bus::pci::power::Timer>, ServiceError>,
++    bridges: &[native::Bridge],
++    clock: Clock,
++    devices: &mut Devices,
++) {
++    let attached = match (services, minimum) {
++        (Some(services), Ok(minimum)) => {
++            // SAFETY: the caller's contract.
++            unsafe { native::acp::attach(services, address, bridges, clock, minimum.clone()) }
++        }
++        (None, _) => Err((Error::Native(ServiceError::Unavailable), None)),
++        (_, Err(error)) => Err((Error::Native(*error), None)),
++    };
++    match attached {
++        Ok(microphone) => devices.microphones.push(microphone),
++        Err((error, kept)) => {
++            devices.failures.push((address, error));
++            devices.owners.extend(kept);
++        }
++    }
+ }
+ 
+ /// What every native attach in one scan shares.
+--- a/crates/stela-soc/src/machine/usb.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/machine/usb.rs	2026-12-26 03:48:40
+@@ -175,6 +175,7 @@
+             system_control,
+             trackpad,
+             audio,
++            microphone,
+         } = cables;
+         // An address that is not a usable unicast one, as a Wi-Fi chip
+         // whose firmware has not named its own yet has, places no USB
+@@ -219,7 +220,12 @@
+             network,
+             bluetooth: bluetooth.map(|kind| bluetooth_function(kind, self.ecid)),
+             disks,
+-            audio: audio.then(Audio::new),
++            // An input only on a speaker that is cabled.
++            audio: audio.then(if microphone {
++                Audio::with_microphone
++            } else {
++                Audio::new
++            }),
+             touch_dropped: 0,
+         };
+         master.peripheral = Some(Hub::new(attachments, "0001")?);
+@@ -275,6 +281,18 @@
+     pub fn audio_status(&mut self) -> Option<(UsbAudioStatus, usize)> {
+         let audio = self.usb_audio()?;
+         Some((audio.status(), audio.queued()))
++    }
++
++    /// The input of the guest's USB audio device; `None` without one. Its
++    /// `bits` are 0 while macOS has it closed.
++    pub fn microphone_status(&mut self) -> Option<UsbMicrophoneStatus> {
++        self.usb_audio()?.microphone_status()
++    }
++
++    /// The host microphone's frames for the guest's open input
++    /// ([`Audio::deliver`]); whether it took them.
++    pub fn microphone_deliver(&mut self, frames: &[[i32; crate::usb::audio::CHANNELS]]) -> bool {
++        self.usb_audio().is_some_and(|audio| audio.deliver(frames))
+     }
+ 
+     fn usb_bluetooth(&mut self) -> Option<&mut Hci> {
+--- a/crates/stela-soc/src/machine.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/machine.rs	2026-12-26 02:59:35
+@@ -35,6 +35,7 @@
+ };
+ pub use crate::usb::{
+     audio::Status as UsbAudioStatus,
++    audio::microphone::Status as UsbMicrophoneStatus,
+     ecm::Counters as UsbNetworkCounters,
+     hci::{
+         Counters as UsbBluetoothCounters, Outbound, Traced as UsbBluetoothTrace,
+@@ -416,6 +417,9 @@
+     /// last port, after the trackpad, so every other function keeps the
+     /// port it has without it (`--audio`).
+     pub audio: bool,
++    /// The speaker function also has an input. Only with a host microphone
++    /// behind it; ignored without `audio`.
++    pub microphone: bool,
+ }
+ 
+ /// The USB Bluetooth controller on the native hub.
+--- a/crates/stela-soc/src/usb/audio/microphone.rs	1969-12-31 18:00:00
++++ b/crates/stela-soc/src/usb/audio/microphone.rs	2026-12-26 03:59:07
+@@ -0,0 +1,286 @@
++//! The speaker function's optional input: a stereo microphone the machine
++//! owner feeds from a host microphone.
++//!
++//! Evidence: USB Audio Class 2.0 4.7.2.1 (Clock Source), 4.7.2.4-5 (Input
++//! and Output Terminals), 4.7.2.8 (Feature Unit), 4.9 (AudioStreaming
++//! interface) and 4.10.1 (isochronous audio data endpoint); Termt20 2.2 for
++//! the microphone terminal type 0x0201; USB 2.0 5.12.4.1 for asynchronous
++//! endpoints. An asynchronous source needs no feedback endpoint: the host
++//! learns its rate from the size of its packets (USB 2.0 5.12.4.2).
++//!
++//! The entities are a clock of its own (ID 5, 48 kHz, read-only), since the
++//! host microphone's crystal is not the speaker's clock, a microphone input
++//! terminal (ID 6), a feature unit with master mute and volume (ID 7) and a
++//! USB streaming output terminal (ID 8). Interface 2 streams on isochronous
++//! IN endpoint 2, with the speaker's two sample sizes.
++//!
++//! Every packet answers with frames: what the owner delivered, or silence
++//! when it delivered nothing, never a missing packet. Delivered frames wait
++//! until [`PRIME_FRAMES`] are queued, which covers a late owner, and a
++//! stream that runs dry goes silent until that many are queued again. What
++//! drift leaves in the queue is worked off by packets of 47 or 49 frames.
++//! Frames are kept only while the host has a streaming setting selected and
++//! are overwritten once they are sent or dropped.
++use super::{
++    AS_GENERAL, CHANNELS, CLOCK_SOURCE, CS_ENDPOINT, CS_INTERFACE, Controls, EP_GENERAL,
++    FEATURE_UNIT, FORMAT_TYPE, INPUT_TERMINAL, OUTPUT_TERMINAL, PACKET_FRAMES, RATE, RING_FRAMES,
++    SETTINGS,
++};
++use crate::usb::control::{
++    CLEAR_FEATURE, ENDPOINT, ENDPOINT_HALT, GET_INTERFACE, GET_STATUS, INTERFACE, Outcome,
++    RECIPIENT_ENDPOINT, RECIPIENT_INTERFACE, SET_FEATURE, SET_INTERFACE, STANDARD, Setup, Stall,
++};
++use alloc::{boxed::Box, vec, vec::Vec};
++
++/// The endpoint's address, its direction bit included, as the bus names it.
++pub(super) const STREAM: u8 = 0x82;
++const ADDRESS: u16 = STREAM as u16;
++pub(super) const STREAM_INTERFACE: u16 = 2;
++pub(super) const CLOCK: u8 = 5;
++const INPUT: u8 = 6;
++pub(super) const FEATURE: u8 = 7;
++const OUTPUT: u8 = 8;
++
++/// Frames of one 1 ms packet at the nominal rate.
++const NOMINAL: usize = RATE as usize / 1000;
++/// Frames queued before a stream starts: 60 ms, as the speaker's router
++/// keeps for the same late turns.
++pub const PRIME_FRAMES: usize = 60 * NOMINAL;
++/// The queue just before a delivery, outside which the packets are sized to
++/// work the drift off.
++const LOW_FRAMES: usize = 20 * NOMINAL;
++const HIGH_FRAMES: usize = 80 * NOMINAL;
++/// One packet in this many carries the correction: 0.26 percent, far more
++/// than two crystals differ by, and no audible step.
++const CORRECTION_PACKETS: u8 = 8;
++
++/// Counters for the owner's diagnostics; none holds sound.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct Counters {
++    /// Packets the host collected.
++    pub packets: u64,
++    /// Frames the owner delivered to an open stream.
++    pub delivered: u64,
++    /// Frames dropped at a full queue.
++    pub overflowed: u64,
++    /// Times a running stream ran dry.
++    pub starved: u64,
++}
++
++/// What the owner reads of the input.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Status {
++    /// The selected setting's bit resolution; 0 while the host has the
++    /// input closed, when no sound may be captured for it.
++    pub bits: u8,
++    pub muted: bool,
++    pub counters: Counters,
++}
++
++/// A queue of frames that leaves none behind.
++struct Queue {
++    frames: Box<[[i32; CHANNELS]]>,
++    first: usize,
++    len: usize,
++}
++
++impl Queue {
++    fn new() -> Self {
++        Self {
++            frames: vec![[0; CHANNELS]; RING_FRAMES].into_boxed_slice(),
++            first: 0,
++            len: 0,
++        }
++    }
++    fn pop(&mut self) -> Option<[i32; CHANNELS]> {
++        if self.len == 0 {
++            return None;
++        }
++        let frame = core::mem::take(&mut self.frames[self.first]);
++        self.first = (self.first + 1) % self.frames.len();
++        self.len -= 1;
++        Some(frame)
++    }
++    /// Whether the oldest frame was dropped for it.
++    fn push(&mut self, frame: [i32; CHANNELS]) -> bool {
++        let dropped = self.len == self.frames.len() && self.pop().is_some();
++        let at = (self.first + self.len) % self.frames.len();
++        self.frames[at] = frame;
++        self.len += 1;
++        dropped
++    }
++    fn clear(&mut self) {
++        while self.pop().is_some() {}
++    }
++}
++
++pub(super) struct Microphone {
++    pub(super) alternate: u8,
++    pub(super) controls: Controls,
++    queue: Queue,
++    /// Whether the queue reached [`PRIME_FRAMES`] since it last ran dry.
++    primed: bool,
++    /// What the corrected packets add to the nominal size.
++    correction: isize,
++    /// Packets since the last corrected one.
++    since: u8,
++    pub(super) counters: Counters,
++}
++
++impl Microphone {
++    pub(super) fn new() -> Self {
++        Self {
++            alternate: 0,
++            controls: Controls::new(),
++            queue: Queue::new(),
++            primed: false,
++            correction: 0,
++            since: 0,
++            counters: Counters::default(),
++        }
++    }
++
++    /// Selects a streaming setting: nothing captured for the last one
++    /// reaches the next.
++    pub(super) fn select(&mut self, alternate: u8) {
++        self.alternate = alternate;
++        self.queue.clear();
++        self.primed = false;
++        self.correction = 0;
++        self.since = 0;
++    }
++
++    #[cfg(test)]
++    pub(super) fn queued(&self) -> usize {
++        self.queue.len
++    }
++
++    /// Queues frames of the open stream.
++    pub(super) fn deliver(&mut self, frames: &[[i32; CHANNELS]]) {
++        if frames.is_empty() {
++            return;
++        }
++        if self.primed {
++            self.correction = match self.queue.len {
++                ..LOW_FRAMES => -1,
++                HIGH_FRAMES.. => 1,
++                _ => 0,
++            };
++        }
++        for &frame in frames {
++            self.counters.overflowed += u64::from(self.queue.push(frame));
++        }
++        self.counters.delivered += frames.len() as u64;
++        self.primed |= self.queue.len >= PRIME_FRAMES;
++    }
++
++    /// One isochronous IN packet of `subslot`-byte samples; its bytes.
++    pub(super) fn send(&mut self, packet: &mut [u8], subslot: usize) -> usize {
++        self.counters.packets += 1;
++        self.since += 1;
++        let mut frames = NOMINAL;
++        if self.since >= CORRECTION_PACKETS {
++            self.since = 0;
++            if self.primed {
++                frames = frames.saturating_add_signed(self.correction);
++            }
++        }
++        let frame = subslot * CHANNELS;
++        let frames = frames.min(packet.len() / frame);
++        let packet = &mut packet[..frames * frame];
++        packet.fill(0);
++        if self.primed && self.queue.len < frames {
++            self.primed = false;
++            self.counters.starved += 1;
++        }
++        if self.primed {
++            for bytes in packet.chunks_exact_mut(frame) {
++                let samples = self.queue.pop().unwrap_or_default();
++                for (raw, sample) in bytes.chunks_exact_mut(subslot).zip(samples) {
++                    let sample = self.controls.apply(sample);
++                    raw.copy_from_slice(&sample.to_le_bytes()[4 - subslot..]);
++                }
++            }
++        }
++        packet.len()
++    }
++
++    /// A standard request to the input's interface or endpoint; `None` for
++    /// another's.
++    pub(super) fn standard(&mut self, setup: Setup, read: bool) -> Option<Result<Outcome, Stall>> {
++        let own = match (setup.kind(), setup.recipient()) {
++            (STANDARD, RECIPIENT_INTERFACE) => STREAM_INTERFACE,
++            (STANDARD, RECIPIENT_ENDPOINT) => ADDRESS,
++            _ => return None,
++        };
++        if setup.index != own {
++            return None;
++        }
++        Some(match (own, setup.request, read) {
++            (_, GET_STATUS, true) => Ok(Outcome::Data(vec![0, 0])),
++            (STREAM_INTERFACE, GET_INTERFACE, true) => Ok(Outcome::Data(vec![self.alternate])),
++            (STREAM_INTERFACE, SET_INTERFACE, false) if setup.value <= 2 => {
++                self.select(setup.value as u8);
++                Ok(Outcome::Done)
++            }
++            // An isochronous endpoint has no halt; the requests succeed.
++            (ADDRESS, CLEAR_FEATURE | SET_FEATURE, false) if setup.value == ENDPOINT_HALT => {
++                Ok(Outcome::Done)
++            }
++            _ => Err(Stall),
++        })
++    }
++
++    /// A class request to one of the input's entities.
++    pub(super) fn entity(
++        &mut self,
++        (entity, selector, channel): (u8, u8, u8),
++        request: u8,
++        read: bool,
++        data: &[u8],
++    ) -> Result<Outcome, Stall> {
++        match entity {
++            CLOCK => super::clock(selector, channel, request, read, data),
++            FEATURE => self
++                .controls
++                .request(selector, channel, request, read, data),
++            _ => Err(Stall),
++        }
++    }
++}
++
++/// The input's descriptors in the AudioControl interface.
++pub(super) fn control() -> Vec<u8> {
++    let mut bytes = vec![8, CS_INTERFACE, CLOCK_SOURCE, CLOCK, 0x01, 0x05, 0, 0];
++    bytes.extend_from_slice(&[17, CS_INTERFACE, INPUT_TERMINAL, INPUT]);
++    // A microphone; two channels, front left and front right.
++    bytes.extend_from_slice(&[0x01, 0x02, 0, CLOCK, CHANNELS as u8, 0x03, 0, 0, 0]);
++    bytes.extend_from_slice(&[0, 0, 0, 0]);
++    // Master mute and volume read-write.
++    bytes.extend_from_slice(&[18, CS_INTERFACE, FEATURE_UNIT, FEATURE, INPUT, 0x0f]);
++    bytes.extend_from_slice(&[0; 12]);
++    bytes.extend_from_slice(&[12, CS_INTERFACE, OUTPUT_TERMINAL, OUTPUT]);
++    // USB streaming.
++    bytes.extend_from_slice(&[0x01, 0x01, 0, FEATURE, CLOCK, 0, 0, 0]);
++    bytes
++}
++
++/// The input's streaming interface, its endpoint polled every `interval`.
++pub(super) fn streams(interval: u8) -> Vec<u8> {
++    let number = STREAM_INTERFACE as u8;
++    let mut bytes = vec![9, INTERFACE, number, 0, 0, 1, 2, 0x20, 0];
++    for (alternate, subslot, bits) in SETTINGS {
++        let [low, high] = ((PACKET_FRAMES * CHANNELS * usize::from(subslot)) as u16).to_le_bytes();
++        bytes.extend_from_slice(&[9, INTERFACE, number, alternate, 1, 1, 2, 0x20, 0]);
++        // Format type I, PCM, two channels.
++        bytes.extend_from_slice(&[16, CS_INTERFACE, AS_GENERAL, OUTPUT, 0, 1, 1, 0, 0, 0]);
++        bytes.extend_from_slice(&[CHANNELS as u8, 0x03, 0, 0, 0, 0]);
++        bytes.extend_from_slice(&[6, CS_INTERFACE, FORMAT_TYPE, 1, subslot, bits]);
++        // Isochronous, asynchronous, data.
++        bytes.extend_from_slice(&[7, ENDPOINT, STREAM, 0x05, low, high, interval]);
++        bytes.extend_from_slice(&[8, CS_ENDPOINT, EP_GENERAL, 0, 0, 0, 0, 0]);
++    }
++    bytes
++}
++
++const _: () = assert!(PRIME_FRAMES < RING_FRAMES);
+--- a/crates/stela-soc/src/usb/audio/tests/microphone_input.rs	1969-12-31 18:00:00
++++ b/crates/stela-soc/src/usb/audio/tests/microphone_input.rs	2026-12-26 03:48:40
+@@ -0,0 +1,306 @@
++//! The speaker function with its input.
++use super::*;
++use crate::usb::audio::microphone::PRIME_FRAMES;
++
++const INPUT_STREAM: u8 = microphone::STREAM;
++
++fn configured() -> Audio {
++    let mut a = Audio::with_microphone();
++    transfer(&mut a, setup(0, SET_ADDRESS, 4, 0, 0), &[]).unwrap();
++    transfer(&mut a, setup(0, SET_CONFIGURATION, 1, 0, 0), &[]).unwrap();
++    a
++}
++
++fn open(a: &mut Audio, alternate: u16) {
++    transfer(a, setup(0x01, SET_INTERFACE, alternate, 2, 0), &[]).unwrap();
++}
++
++fn packet(a: &mut Audio) -> Vec<u8> {
++    let mut bytes = [0xaa; 512];
++    let Ok(Reply::Ack(n)) = a.packet(INPUT_STREAM, Token::In, &mut bytes) else {
++        panic!("an isochronous IN packet always answers");
++    };
++    bytes[..n].to_vec()
++}
++
++fn configuration(a: &mut Audio) -> Vec<u8> {
++    transfer(a, setup(0x80, GET_DESCRIPTOR, 0x200, 0, 1024), &[]).unwrap()
++}
++
++/// The descriptors of `bytes`, whose lengths walk it exactly.
++fn walk(mut bytes: &[u8]) -> Vec<&[u8]> {
++    let mut found = Vec::new();
++    while !bytes.is_empty() {
++        let (one, rest) = bytes.split_at(usize::from(bytes[0]));
++        found.push(one);
++        bytes = rest;
++    }
++    found
++}
++
++#[test]
++fn the_input_adds_its_descriptors_and_changes_none_of_the_speaker_s() {
++    let speaker = configuration(&mut Audio::new());
++    let both = configuration(&mut configured());
++    assert_eq!(
++        usize::from(u16::from_le_bytes([both[2], both[3]])),
++        both.len()
++    );
++    assert_eq!((speaker[4], both[4]), (2, 3));
++    let (speaker, both) = (walk(&speaker), walk(&both));
++    // Each of the speaker's descriptors is there, in order, but for the
++    // counts: the configuration, the association and the control header.
++    let mut rest = both.iter();
++    for descriptor in &speaker {
++        let counts = matches!(descriptor[1], 2 | 0x0b)
++            || (descriptor[1], descriptor[2]) == (CS_INTERFACE, 1) && descriptor.len() == 9;
++        assert!(
++            rest.any(|d| d == descriptor || (counts && d[..2] == descriptor[..2])),
++            "{descriptor:02x?}"
++        );
++    }
++    let association = both.iter().find(|d| d[1] == 0x0b).unwrap();
++    assert_eq!(association[..4], [8, 0x0b, 0, 3]);
++    // A microphone terminal and its streaming terminal.
++    let terminals: Vec<_> = both
++        .iter()
++        .take_while(|d| !(d[1] == INTERFACE && d[2] == 1))
++        .filter(|d| d[1] == CS_INTERFACE && matches!(d[2], INPUT_TERMINAL | OUTPUT_TERMINAL))
++        .map(|d| (d[2], u16::from_le_bytes([d[4], d[5]])))
++        .collect();
++    assert_eq!(
++        terminals,
++        [
++            (INPUT_TERMINAL, 0x0101),
++            (OUTPUT_TERMINAL, 0x0301),
++            (INPUT_TERMINAL, 0x0201),
++            (OUTPUT_TERMINAL, 0x0101),
++        ]
++    );
++    // Its endpoints: isochronous, asynchronous, IN, 49 frames at most.
++    let endpoints: Vec<_> = both
++        .iter()
++        .filter(|d| d[1] == ENDPOINT && d[2] & 0x80 != 0)
++        .map(|d| (d[2], d[3], u16::from_le_bytes([d[4], d[5]])))
++        .collect();
++    assert_eq!(endpoints, [(0x82, 0x05, 196), (0x82, 0x05, 294)]);
++}
++
++#[test]
++fn the_speaker_alone_has_no_input_to_open_or_feed() {
++    let mut a = super::configured();
++    assert_eq!(a.microphone_status(), None);
++    assert!(!a.deliver(&[[1, 1]; 4]));
++    assert!(transfer(&mut a, setup(0x01, SET_INTERFACE, 1, 2, 0), &[]).is_err());
++    assert_eq!(
++        a.packet(INPUT_STREAM, Token::In, &mut [0; 196]),
++        Ok(Reply::Stall)
++    );
++}
++
++#[test]
++fn a_closed_input_stalls_and_takes_no_frames() {
++    let mut a = configured();
++    assert_eq!(a.microphone_status().unwrap().bits, 0);
++    assert!(!a.deliver(&[[1 << 16; 2]; 4800]));
++    assert_eq!(
++        a.packet(INPUT_STREAM, Token::In, &mut [0; 196]),
++        Ok(Reply::Stall)
++    );
++    // Nothing offered while it was closed is heard once it opens.
++    open(&mut a, 1);
++    for _ in 0..200 {
++        assert!(packet(&mut a).iter().all(|byte| *byte == 0));
++    }
++}
++
++#[test]
++fn an_open_input_sends_silence_until_the_microphone_delivers_then_its_samples() {
++    for (alternate, subslot, bits) in [(1, 2, 16), (2, 3, 24)] {
++        let mut a = configured();
++        open(&mut a, alternate);
++        assert_eq!(a.microphone_status().unwrap().bits, bits);
++        for _ in 0..20 {
++            assert_eq!(packet(&mut a), vec![0; 48 * 2 * subslot]);
++        }
++        let frames: Vec<[i32; 2]> = (1..=PRIME_FRAMES as i32)
++            .map(|n| [n << 16, -n << 16])
++            .collect();
++        // Short of the cushion it stays silent, and drops nothing.
++        assert!(a.deliver(&frames[..PRIME_FRAMES - 1]));
++        assert!(packet(&mut a).iter().all(|byte| *byte == 0));
++        a.deliver(&frames[PRIME_FRAMES - 1..]);
++        let mut heard = Vec::new();
++        for _ in 0..PRIME_FRAMES / 48 {
++            for sample in packet(&mut a).chunks_exact(subslot) {
++                let mut word = [0; 4];
++                word[4 - subslot..].copy_from_slice(sample);
++                heard.push(i32::from_le_bytes(word));
++            }
++        }
++        assert_eq!(heard, frames.as_flattened());
++        // Dry again: silence, counted once.
++        for _ in 0..5 {
++            assert_eq!(packet(&mut a), vec![0; 48 * 2 * subslot]);
++        }
++        assert_eq!(a.microphone_status().unwrap().counters.starved, 1);
++    }
++}
++
++#[test]
++fn closing_or_reconfiguring_forgets_what_was_queued() {
++    for reset in [false, true] {
++        let mut a = configured();
++        open(&mut a, 1);
++        a.deliver(&vec![[0x1234_0000; 2]; 2 * PRIME_FRAMES]);
++        assert!(packet(&mut a).iter().any(|byte| *byte != 0));
++        if reset {
++            transfer(&mut a, setup(0, SET_CONFIGURATION, 1, 0, 0), &[]).unwrap();
++        } else {
++            open(&mut a, 0);
++        }
++        let input = a.state.microphone.as_ref().unwrap();
++        assert_eq!((input.alternate, input.queued()), (0, 0));
++        open(&mut a, 1);
++        for _ in 0..200 {
++            assert!(packet(&mut a).iter().all(|byte| *byte == 0));
++        }
++    }
++}
++
++#[test]
++fn the_input_s_mute_and_volume_are_its_own() {
++    let mut a = configured();
++    let feature = microphone::FEATURE;
++    assert_eq!(
++        transfer(
++            &mut a,
++            entity(0xa1, CUR, SAM_FREQ, microphone::CLOCK, 4),
++            &[]
++        )
++        .unwrap(),
++        RATE.to_le_bytes()
++    );
++    transfer(&mut a, entity(0x21, CUR, MUTE, feature, 1), &[1]).unwrap();
++    assert!(a.microphone_status().unwrap().muted);
++    assert!(!a.status().muted);
++    open(&mut a, 1);
++    a.deliver(&vec![[0x4000_0000; 2]; PRIME_FRAMES]);
++    assert!(packet(&mut a).iter().all(|byte| *byte == 0));
++    transfer(&mut a, entity(0x21, CUR, MUTE, feature, 1), &[0]).unwrap();
++    transfer(
++        &mut a,
++        entity(0x21, CUR, VOLUME, feature, 2),
++        &i16::to_le_bytes(-6 * 256),
++    )
++    .unwrap();
++    let bytes = packet(&mut a);
++    let half = f64::from(i16::from_le_bytes([bytes[0], bytes[1]])) / f64::from(0x4000);
++    assert!((half - 0.501).abs() < 0.001, "{half}");
++    assert_eq!(a.status().volume, 0);
++}
++
++/// A microphone crystal 200 ppm off either way, delivered in periods of
++/// 1024 frames as the host's engine completes them: the queue neither runs
++/// dry nor overflows, over ten minutes.
++#[test]
++fn packets_of_47_or_49_frames_follow_the_microphone_s_clock() {
++    for offset in [-200i64, 0, 200] {
++        let mut a = configured();
++        open(&mut a, 1);
++        let (mut made, mut given) = (0i64, 0i64);
++        let period = [[1 << 16; 2]; 1024];
++        for _ in 0..600_000 {
++            made += 48 * (1_000_000 + offset);
++            while made / 1_000_000 - given >= 1024 {
++                a.deliver(&period);
++                given += 1024;
++            }
++            let bytes = packet(&mut a).len();
++            assert!(matches!(bytes / 4, 47..=49) && bytes.is_multiple_of(4));
++        }
++        let counters = a.microphone_status().unwrap().counters;
++        assert_eq!((counters.starved, counters.overflowed), (0, 0), "{offset}");
++    }
++}
++
++/// The host's UAC2 class driver finds the input behind the modeled xHCI,
++/// and still plays through the speaker beside it.
++#[test]
++fn a_uac2_host_driver_finds_the_input_and_plays_beside_it() {
++    let hub = Hub::new(One(Audio::with_microphone()), "HUB").unwrap();
++    let mut bench = host::bench(hub);
++    let mut found = host::run(&mut bench);
++    assert!(found.failures.is_empty(), "{:?}", found.failures);
++    assert_eq!(found.audio.len(), 1, "{:?}", found.unused);
++    let mut audio = found.audio.remove(0);
++    let formats: Vec<_> = audio
++        .binding()
++        .formats
++        .iter()
++        .map(|f| (f.direction, f.channels, f.subslot, f.bits, f.sync.clone()))
++        .collect();
++    assert_eq!(
++        formats,
++        [
++            (Direction::Playback, 2, 2, 16, StreamSync::Adaptive),
++            (Direction::Playback, 2, 3, 24, StreamSync::Adaptive),
++            // What this driver calls a source that needs no feedback.
++            (Direction::Capture, 2, 2, 16, StreamSync::Synchronous),
++            (Direction::Capture, 2, 3, 24, StreamSync::Synchronous),
++        ]
++    );
++    let pcm: Vec<u8> = (0..4800 * 4).map(|n| n as u8).collect();
++    audio.start_playback(0, RATE, &pcm, true).unwrap();
++    let drained = (0..20_000).any(|_| audio.poll().unwrap().playback_drained);
++    assert!(drained, "{:?}", audio.progress());
++    {
++        let model = &mut bench.model.borrow_mut().function.ports.0;
++        assert_eq!(model.take(&mut vec![[0; 2]; 4801]), 4800);
++        assert_eq!(model.microphone_status().unwrap().bits, 0);
++    }
++    // Recording: silence first, then what the owner delivers, in order.
++    audio.start_capture(2, RATE).unwrap();
++    let frames: Vec<[i32; 2]> = (1..=4800).map(|n| [n << 16, -n << 16]).collect();
++    bench.model.borrow_mut().function.ports.0.deliver(&frames);
++    let mut heard: Vec<u8> = Vec::new();
++    let mut buffer = [0; 4096];
++    for _ in 0..20_000 {
++        audio.poll().unwrap();
++        let read = audio.read_capture(&mut buffer).unwrap();
++        heard.extend_from_slice(&buffer[..read]);
++        let queued = bench
++            .model
++            .borrow()
++            .function
++            .ports
++            .0
++            .state
++            .microphone
++            .as_ref()
++            .unwrap()
++            .queued();
++        if queued < 48 && read == 0 {
++            break;
++        }
++    }
++    let sent: Vec<u8> = frames
++        .iter()
++        .flatten()
++        .flat_map(|sample| ((sample >> 16) as i16).to_le_bytes())
++        .collect();
++    let status = bench.model.borrow().function.ports.0.microphone_status();
++    let first = heard.iter().position(|byte| *byte != 0).unwrap_or_else(|| {
++        panic!(
++            "{} silent bytes, {status:?}, {:?}",
++            heard.len(),
++            audio.progress()
++        )
++    });
++    let whole = (heard.len() - first).min(sent.len()) / 4 * 4;
++    assert!(whole >= sent.len() / 2, "{whole} of {}", sent.len());
++    assert_eq!(heard[first..first + whole], sent[..whole]);
++    audio.stop_capture().unwrap();
++    let model = &bench.model.borrow().function.ports.0;
++    assert_eq!(model.microphone_status().unwrap().bits, 0);
++}
+--- a/crates/stela-soc/src/usb/audio/tests.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/audio/tests.rs	2026-12-26 03:02:38
+@@ -12,6 +12,8 @@
+ };
+ use stela_drivers::{audio::Direction, usb::audio::Sync as StreamSync};
+ 
++mod microphone_input;
++
+ fn configured() -> Audio {
+     let mut a = Audio::new();
+     transfer(&mut a, setup(0, SET_ADDRESS, 4, 0, 0), &[]).unwrap();
+--- a/crates/stela-soc/src/usb/audio.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/audio.rs	2026-12-26 04:02:33
+@@ -15,8 +15,10 @@
+ //! The function is one stereo output: a fixed internal 48 kHz clock (ID 1,
+ //! frequency and validity read-only), a USB streaming input terminal (ID
+ //! 2), a feature unit with master mute and volume (ID 3) and a speaker
+-//! output terminal (ID 4). There is no input terminal, so the host sees no
+-//! capture device. Interface 1 streams: alternate setting 1 carries 16-bit
++//! output terminal (ID 4). [`Audio::new`] has no microphone, so the host
++//! sees no capture device; [`Audio::with_microphone`], for an owner with a
++//! real one, adds the input [`microphone`] describes and moves nothing
++//! else. Interface 1 streams: alternate setting 1 carries 16-bit
+ //! and setting 2 24-bit samples (3-byte subslots), each on isochronous OUT
+ //! endpoint 1, adaptive: the host sends at its own clock's rate and the
+ //! owner absorbs the difference. Each 1 ms service interval carries up to
+@@ -44,6 +46,9 @@
+ use crate::Result;
+ use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
+ 
++pub mod microphone;
++use microphone::Microphone;
++
+ /// The only sample rate.
+ pub const RATE: u32 = 48_000;
+ pub const CHANNELS: usize = 2;
+@@ -121,20 +126,26 @@
+     state: State,
+ }
+ 
+-struct State {
+-    alternate: u8,
++/// A feature unit's master mute and volume.
++struct Controls {
+     muted: bool,
+     volume: i16,
+     /// The volume's gain in Q30.
+     gain: i64,
++}
++
++struct State {
++    alternate: u8,
++    controls: Controls,
+     ring: VecDeque<[i32; CHANNELS]>,
+     /// Frames received since the owner last took frames.
+     fresh: usize,
+     due: bool,
+     counters: Counters,
++    microphone: Option<Microphone>,
+ }
+ 
+-fn descriptors() -> Descriptors {
++fn descriptors(microphone: bool) -> Descriptors {
+     let device = [
+         18,
+         DEVICE,
+@@ -148,7 +159,9 @@
+         0x12, // vendor 0x1209 (pid.codes)
+         0x03,
+         0x00, // its test product ID
+-        0x00,
++        // Another release with the microphone, so a host that remembers the
++        // speaker's descriptors reads these.
++        u8::from(microphone),
+         0x01,
+         1,
+         2,
+@@ -211,7 +224,13 @@
+         0,
+         0,
+     ];
+-    let total = (9 + clock.len() + input.len() + feature.len() + output.len()) as u16;
++    let captured = if microphone {
++        microphone::control()
++    } else {
++        Vec::new()
++    };
++    let total =
++        (9 + clock.len() + input.len() + feature.len() + output.len() + captured.len()) as u16;
+     let [total_low, total_high] = total.to_le_bytes();
+     // bcdADC 2.00, category desktop speaker.
+     let header = [
+@@ -254,17 +273,25 @@
+             streams.push(vec![7, ENDPOINT, STREAM, 0x09, low, high, interval]);
+             streams.push(vec![8, CS_ENDPOINT, EP_GENERAL, 0, 0, 0, 0, 0]);
+         }
++        let association = [8, 0x0b, 0, 2 + u8::from(microphone), 1, 0, 0x20, 0];
+         let mut parts: Vec<&[u8]> = vec![
+             // One association of the control and streaming interfaces.
+-            &[8, 0x0b, 0, 2, 1, 0, 0x20, 0],
++            &association,
+             &[9, INTERFACE, 0, 0, 0, 1, 1, 0x20, 0],
+             &header,
+             &clock,
+             &input,
+             &feature,
+             &output,
++            &captured,
+         ];
+         parts.extend(streams.iter().map(Vec::as_slice));
++        let capture = if microphone {
++            microphone::streams(interval)
++        } else {
++            Vec::new()
++        };
++        parts.push(&capture);
+         control::configuration(1, 0, &parts)
+     };
+     let qualifier = [
+@@ -308,6 +335,72 @@
+     bytes
+ }
+ 
++/// A request to a fixed internal 48 kHz clock.
++fn clock(
++    selector: u8,
++    channel: u8,
++    request: u8,
++    read: bool,
++    data: &[u8],
++) -> Result<Outcome, Stall> {
++    match (selector, channel, request, read) {
++        (SAM_FREQ, 0, CUR, true) => Ok(Outcome::Data(RATE.to_le_bytes().to_vec())),
++        (SAM_FREQ, 0, RANGE, true) => Ok(Outcome::Data(range(4, RATE as i32, RATE as i32, 0))),
++        (SAM_FREQ, 0, CUR, false) if data == RATE.to_le_bytes() => Ok(Outcome::Done),
++        (CLOCK_VALID, 0, CUR, true) => Ok(Outcome::Data(vec![1])),
++        _ => Err(Stall),
++    }
++}
++
++impl Controls {
++    fn new() -> Self {
++        Self {
++            muted: false,
++            volume: VOLUME_MAX,
++            gain: UNITY,
++        }
++    }
++
++    fn apply(&self, sample: i32) -> i32 {
++        let gain = if self.muted { 0 } else { self.gain };
++        ((i64::from(sample) * gain) >> 30) as i32
++    }
++
++    fn request(
++        &mut self,
++        selector: u8,
++        channel: u8,
++        request: u8,
++        read: bool,
++        data: &[u8],
++    ) -> Result<Outcome, Stall> {
++        match (selector, channel, request, read) {
++            (MUTE, 0, CUR, true) => Ok(Outcome::Data(vec![u8::from(self.muted)])),
++            (MUTE, 0, CUR, false) if data.len() == 1 => {
++                self.muted = data[0] != 0;
++                Ok(Outcome::Done)
++            }
++            (VOLUME, 0, CUR, true) => Ok(Outcome::Data(self.volume.to_le_bytes().to_vec())),
++            (VOLUME, 0, RANGE, true) => Ok(Outcome::Data(range(
++                2,
++                i32::from(VOLUME_MIN),
++                i32::from(VOLUME_MAX),
++                i32::from(VOLUME_STEP),
++            ))),
++            (VOLUME, 0, CUR, false) if data.len() == 2 => {
++                let asked = i16::from_le_bytes([data[0], data[1]]).clamp(VOLUME_MIN, VOLUME_MAX);
++                // Round down to a step: toward the minimum.
++                let steps = (i32::from(VOLUME_MAX) - i32::from(asked) + i32::from(VOLUME_STEP) - 1)
++                    / i32::from(VOLUME_STEP);
++                self.volume = (i32::from(VOLUME_MAX) - steps * i32::from(VOLUME_STEP)) as i16;
++                self.gain = gain(self.volume);
++                Ok(Outcome::Done)
++            }
++            _ => Err(Stall),
++        }
++    }
++}
++
+ impl Default for Audio {
+     fn default() -> Self {
+         Self::new()
+@@ -315,18 +408,28 @@
+ }
+ 
+ impl Audio {
++    /// The speaker alone.
+     pub fn new() -> Self {
++        Self::build(false)
++    }
++
++    /// The speaker and an input. Only for an owner that has a microphone to
++    /// feed it from ([`Self::deliver`]).
++    pub fn with_microphone() -> Self {
++        Self::build(true)
++    }
++
++    fn build(microphone: bool) -> Self {
+         Self {
+-            control: Control::new(descriptors()),
++            control: Control::new(descriptors(microphone)),
+             state: State {
+                 alternate: 0,
+-                muted: false,
+-                volume: VOLUME_MAX,
+-                gain: UNITY,
++                controls: Controls::new(),
+                 ring: VecDeque::with_capacity(RING_FRAMES),
+                 fresh: 0,
+                 due: false,
+                 counters: Counters::default(),
++                microphone: microphone.then(Microphone::new),
+             },
+         }
+     }
+@@ -334,13 +437,44 @@
+     /// The selected setting's (subslot bytes, bit resolution), while the
+     /// guest streams.
+     fn setting(&self) -> Option<(u8, u8)> {
+-        let alternate = self.state.alternate;
++        self.setting_of(self.state.alternate)
++    }
++
++    fn setting_of(&self, alternate: u8) -> Option<(u8, u8)> {
+         SETTINGS
+             .iter()
+             .find(|(a, ..)| *a == alternate && self.control.configuration() != 0)
+             .map(|&(_, subslot, bits)| (subslot, bits))
+     }
+ 
++    /// The input's selected setting, as [`Self::setting`].
++    fn input_setting(&self) -> Option<(u8, u8)> {
++        self.setting_of(self.state.microphone.as_ref()?.alternate)
++    }
++
++    /// The input's stream and counters; `None` without a microphone.
++    pub fn microphone_status(&self) -> Option<microphone::Status> {
++        let input = self.state.microphone.as_ref()?;
++        Some(microphone::Status {
++            bits: self.input_setting().map_or(0, |(_, bits)| bits),
++            muted: input.controls.muted,
++            counters: input.counters,
++        })
++    }
++
++    /// Frames of the host's microphone, MSB-aligned, for the guest's open
++    /// input; dropped while it is closed. Whether they were taken.
++    pub fn deliver(&mut self, frames: &[[i32; CHANNELS]]) -> bool {
++        let open = self.input_setting().is_some();
++        match &mut self.state.microphone {
++            Some(input) if open => {
++                input.deliver(frames);
++                true
++            }
++            _ => false,
++        }
++    }
++
+     /// Whether the guest has a streaming setting selected.
+     pub fn streaming(&self) -> bool {
+         self.setting().is_some()
+@@ -349,8 +483,8 @@
+     pub fn status(&self) -> Status {
+         Status {
+             bits: self.setting().map_or(0, |(_, bits)| bits),
+-            muted: self.state.muted,
+-            volume: self.state.volume,
++            muted: self.state.controls.muted,
++            volume: self.state.controls.volume,
+             counters: self.state.counters,
+         }
+     }
+@@ -365,9 +499,8 @@
+     pub fn take(&mut self, out: &mut [[i32; CHANNELS]]) -> usize {
+         let state = &mut self.state;
+         let n = out.len().min(state.ring.len());
+-        let gain = if state.muted { 0 } else { state.gain };
+         for (slot, frame) in out.iter_mut().zip(state.ring.drain(..n)) {
+-            *slot = frame.map(|sample| ((i64::from(sample) * gain) >> 30) as i32);
++            *slot = frame.map(|sample| state.controls.apply(sample));
+         }
+         state.fresh = 0;
+         n
+@@ -417,37 +550,17 @@
+         let entity = (setup.index >> 8) as u8;
+         let (selector, channel) = ((setup.value >> 8) as u8, setup.value as u8);
+         let read = setup.device_to_host();
+-        match (entity, selector, channel, setup.request, read) {
+-            (CLOCK, SAM_FREQ, 0, CUR, true) => Ok(Outcome::Data(RATE.to_le_bytes().to_vec())),
+-            (CLOCK, SAM_FREQ, 0, RANGE, true) => {
+-                Ok(Outcome::Data(range(4, RATE as i32, RATE as i32, 0)))
+-            }
+-            (CLOCK, SAM_FREQ, 0, CUR, false) if data == RATE.to_le_bytes() => Ok(Outcome::Done),
+-            (CLOCK, CLOCK_VALID, 0, CUR, true) => Ok(Outcome::Data(vec![1])),
+-            (FEATURE, MUTE, 0, CUR, true) => Ok(Outcome::Data(vec![u8::from(self.muted)])),
+-            (FEATURE, MUTE, 0, CUR, false) if data.len() == 1 => {
+-                self.muted = data[0] != 0;
+-                Ok(Outcome::Done)
+-            }
+-            (FEATURE, VOLUME, 0, CUR, true) => {
+-                Ok(Outcome::Data(self.volume.to_le_bytes().to_vec()))
+-            }
+-            (FEATURE, VOLUME, 0, RANGE, true) => Ok(Outcome::Data(range(
+-                2,
+-                i32::from(VOLUME_MIN),
+-                i32::from(VOLUME_MAX),
+-                i32::from(VOLUME_STEP),
+-            ))),
+-            (FEATURE, VOLUME, 0, CUR, false) if data.len() == 2 => {
+-                let asked = i16::from_le_bytes([data[0], data[1]]).clamp(VOLUME_MIN, VOLUME_MAX);
+-                // Round down to a step: toward the minimum.
+-                let steps = (i32::from(VOLUME_MAX) - i32::from(asked) + i32::from(VOLUME_STEP) - 1)
+-                    / i32::from(VOLUME_STEP);
+-                self.volume = (i32::from(VOLUME_MAX) - steps * i32::from(VOLUME_STEP)) as i16;
+-                self.gain = gain(self.volume);
+-                Ok(Outcome::Done)
+-            }
+-            _ => Err(Stall),
++        match entity {
++            CLOCK => clock(selector, channel, setup.request, read, data),
++            FEATURE => self
++                .controls
++                .request(selector, channel, setup.request, read, data),
++            _ => self.microphone.as_mut().ok_or(Stall)?.entity(
++                (entity, selector, channel),
++                setup.request,
++                read,
++                data,
++            ),
+         }
+     }
+ }
+@@ -458,11 +571,19 @@
+         self.ring.clear();
+         self.fresh = 0;
+         self.due = false;
++        if let Some(input) = &mut self.microphone {
++            input.select(0);
++        }
+         Ok(())
+     }
+ 
+     fn request(&mut self, setup: Setup, data: &[u8]) -> Result<Outcome, Stall> {
+         let read = setup.device_to_host();
++        if let Some(input) = &mut self.microphone
++            && let Some(answer) = input.standard(setup, read)
++        {
++            return answer;
++        }
+         match (setup.kind(), setup.recipient(), setup.request, read) {
+             (CLASS, RECIPIENT_INTERFACE, ..) if setup.index & 0xff == CONTROL_INTERFACE => {
+                 self.entity(setup, data)
+@@ -513,6 +634,14 @@
+     fn packet(&mut self, endpoint: u8, token: Token, data: &mut [u8]) -> Result<Reply> {
+         if endpoint == 0 {
+             return self.control.packet(token, data, &mut self.state);
++        }
++        if let (microphone::STREAM, Token::In, Some((subslot, _)), Some(input)) = (
++            endpoint,
++            token,
++            self.input_setting(),
++            &mut self.state.microphone,
++        ) {
++            return Ok(Reply::Ack(input.send(data, usize::from(subslot))));
+         }
+         Ok(match (endpoint, token, self.setting()) {
+             (STREAM, Token::Out, Some((subslot, _))) => {

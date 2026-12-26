@@ -1,0 +1,816 @@
+--- base/crates/stela-soc/src/usb/hci.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-soc/src/usb/hci.rs	2026-12-26 02:54:05
+@@ -516,6 +516,14 @@
+         let mut hci = Self::with(&APPLE_MODULE, None);
+         hci.state.bridge = Some(Box::new(bridge::Bridge::new(address)));
+         hci
++    }
++
++    /// Lends the guest the host controller's LE advertising too
++    /// (`--bluetooth-advertise`); nothing without a bridge.
++    pub fn lend_advertising(&mut self) {
++        if let Some(bridge) = self.state.bridge.as_mut() {
++            bridge.lend_advertising();
++        }
+     }
+ 
+     fn with(identity: &Identity, model: Option<Box<model::Model>>) -> Self {
+--- base/crates/stela-soc/src/usb/hci/bridge.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-soc/src/usb/hci/bridge.rs	2026-12-26 03:07:42
+@@ -67,6 +67,13 @@
+ //!   connections' data at each fourfold; so are the L2CAP signalling of
+ //!   each classic connection and its AVDTP signals ([`l2cap`]), which show
+ //!   how far headphones' profiles got.
++//! - LE advertising is the shadow's, which puts nothing on the air, unless
++//!   the boot lends it ([`Bridge::lend_advertising`],
++//!   `--bluetooth-advertise`): then the guest's legacy advertising runs on
++//!   the controller, and a central that connects to it is a connection like
++//!   any other. A fallback leaves the controller alone, so an advertisement
++//!   then on the air stays there until the controller is reset or a central
++//!   connects to it.
+ //! - The owner carries packets to and from the controller through a
+ //!   [`Link`] and the [`HostController`] trait.
+ use super::model::Model;
+@@ -271,6 +278,10 @@
+     /// malformed.
+     pub le_reports_forwarded: u64,
+     pub le_reports_dropped: u64,
++    /// Times the controller took the guest's start of LE advertising, and
++    /// advertising commands it refused; none unless advertising is lent.
++    pub le_advertising_starts: u64,
++    pub le_advertising_refused: u64,
+     /// The connections' data ([`acl`]), and how many are open now.
+     pub acl: acl::Counters,
+     pub connections: usize,
+@@ -328,6 +339,9 @@
+ pub struct Bridge {
+     shadow: Model,
+     fallen: Option<Fallback>,
++    /// Whether the guest's LE advertising is the controller's
++    /// ([`Self::lend_advertising`]).
++    advertising: bool,
+     pending: Option<Pending>,
+     backlog: VecDeque<Vec<u8>>,
+     /// Whether the controller is kept out until the guest's next HCI Reset
+@@ -409,6 +423,10 @@
+ const LE_META: u8 = 0x3e;
+ const LE_CONNECTION_COMPLETE: u8 = 0x01;
+ const LE_ENHANCED_CONNECTION_COMPLETE: u8 = 0x0a;
++/// The peripheral's role in LE Connection Complete (7.7.65.1), and its
++/// status when high duty cycle directed advertising ends (Vol 1 Part F 1.3).
++const PERIPHERAL: u8 = 0x01;
++const ADVERTISING_TIMEOUT: u8 = 0x3c;
+ /// An ACL link (Connection Complete's link type).
+ const ACL_LINK: u8 = 0x01;
+ /// Page Timeout and Connection Timeout (Vol 1 Part F 1.3).
+@@ -520,6 +538,7 @@
+         Self {
+             shadow: Model::new(address),
+             fallen: None,
++            advertising: false,
+             pending: None,
+             backlog: VecDeque::new(),
+             resync: false,
+@@ -544,6 +563,13 @@
+             data_noted: DATA_NOTED,
+             counters: Counters::default(),
+         }
++    }
++
++    /// Lends the guest the controller's LE advertising too
++    /// (`--bluetooth-advertise`, [`policy::ADVERTISING`]), asked before the
++    /// guest's first command.
++    pub fn lend_advertising(&mut self) {
++        self.advertising = true;
+     }
+ 
+     /// Whether a forwarded command is in flight, so another waits.
+@@ -714,7 +740,11 @@
+         if opcode(packet) == WRITE_BD_ADDR && packet.len() == 3 + 6 {
+             self.written = packet[3..].try_into().ok();
+         }
+-        let route = policy::forward(packet);
++        let route = if self.advertising {
++            policy::forward_advertising(packet)
++        } else {
++            policy::forward(packet)
++        };
+         // A command the model lacks never reaches the shadow: its answer,
+         // should the controller give none, is the refusal.
+         let lent = match route {
+@@ -738,6 +768,10 @@
+                 .first()
+                 .and_then(|e| Completion::of(e))
+                 .is_some_and(|c| c.status == 0);
++        // Advertising the shadow refuses (an address the module cannot
++        // generate, a change while it advertises) is not the controller's,
++        // so the two never advertise differently.
++        let route = route.filter(|_| accepted || !policy::advertises(opcode(packet)));
+         let request = accepted.then(|| self.scan.note(packet)).flatten();
+         let (command, kind) = match (request, route) {
+             (Some(request), _) => {
+@@ -1131,6 +1165,25 @@
+             [DISCONNECTION_COMPLETE, 4, 0, low, high, _] => {
+                 self.signals.closed(handle(low, high));
+                 return self.acl.close(handle(low, high));
++            }
++            // LE (Enhanced) Connection Complete in the peripheral's role
++            // (1), or Advertising Timeout: what the guest advertised ended,
++            // so the shadow advertises no more, and still initiates.
++            [
++                LE_META,
++                _,
++                LE_CONNECTION_COMPLETE | LE_ENHANCED_CONNECTION_COMPLETE,
++                status,
++                low,
++                high,
++                role,
++                ..,
++            ] if status == ADVERTISING_TIMEOUT || (status == 0 && role == PERIPHERAL) => {
++                self.shadow_only(policy::SET_ADVERTISING_ENABLE, &[0], now);
++                if status == 0 {
++                    self.acl.open(handle(low, high), acl::Transport::Le);
++                    self.came_up = true;
++                }
+             }
+             // LE (Enhanced) Connection Complete: the guest initiated it, so
+             // the shadow initiates no more.
+@@ -1191,6 +1244,9 @@
+             }
+             _ => {}
+         }
++        if policy::advertises(pending.opcode) {
++            self.follow_advertising(pending, chip, now);
++        }
+         match pending.opcode {
+             RESET if chip.status == 0 => self.resync = false,
+             READ_BD_ADDR if chip.status == 0 && chip.returns.len() == 6 => {
+@@ -1222,6 +1278,36 @@
+         }
+     }
+ 
++    /// The controller answered an advertising command: a start it refused
++    /// is none for the shadow either, and the log says the first start and
++    /// the first refusal. Neither line holds an address or what is
++    /// advertised.
++    fn follow_advertising(&mut self, pending: &Pending, chip: &Completion<'_>, now: u64) {
++        let start = pending.opcode == policy::SET_ADVERTISING_ENABLE && pending.parameters == [1];
++        if chip.status == 0 {
++            if start {
++                self.counters.le_advertising_starts += 1;
++                if self.counters.le_advertising_starts == 1 {
++                    self.note(Some(Note(
++                        "advertising: the controller runs the guest's LE advertising".into(),
++                    )));
++                }
++            }
++            return;
++        }
++        if start {
++            self.shadow_only(policy::SET_ADVERTISING_ENABLE, &[0], now);
++        }
++        self.counters.le_advertising_refused += 1;
++        if self.counters.le_advertising_refused == 1 {
++            self.note(Some(Note(alloc::format!(
++                "advertising: the controller refused {:#06x}, status {:#04x}",
++                pending.opcode,
++                chip.status
++            ))));
++        }
++    }
++
+     fn answer(&mut self, pending: Pending, chip: &Completion<'_>, now: u64) -> Vec<Step> {
+         let kind = match pending.kind {
+             Kind::Forward(kind) => kind,
+--- base/crates/stela-soc/src/usb/hci/bridge/policy.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-soc/src/usb/hci/bridge/policy.rs	2026-12-26 02:54:05
+@@ -29,7 +29,10 @@
+ //!   Broadcom vendor commands), so bluetoothd stays on its BCM20702B0 path;
+ //! - host flow control: controller-to-host flow control stays off in the
+ //!   host's controller, as Linux leaves it, and the USB queues push back;
+-//! - LE advertising: the guest is the central of its mice and keyboards;
++//! - LE advertising, unless the boot lends it (`--bluetooth-advertise`,
++//!   [`ADVERTISING`]): the guest is the central of its mice and keyboards.
++//!   Without it the shadow accepts the guest's advertising and nothing goes
++//!   on the air;
+ //! - synchronous (SCO, eSCO) links, which the function does not carry: a
+ //!   peer's request for one is refused on the controller ([`reject_voice`])
+ //!   and never reaches the guest, and their features stay hidden;
+@@ -106,6 +109,12 @@
+     /// the guest's LE data to them (`super::acl`), so bluetoothd's own flow
+     /// control stays the one it was traced with.
+     LeBuffers,
++    /// With LE advertising lent: as [`Self::Commands`], less each command of
++    /// [`ADVERTISING`] the controller lacks.
++    AdvertisingCommands,
++    /// With LE advertising lent, LE Read Supported States: the combinations
++    /// of advertising, scanning and initiating both have.
++    LeStates,
+ }
+ 
+ /// The LE features the guest is shown, those the controller has: LE
+@@ -140,6 +149,14 @@
+                 .collect()
+         };
+         match self {
++            Self::AdvertisingCommands => Self::Commands
++                .returns(shadow, chip)
++                .iter()
++                .zip(ADVERTISING_MASK)
++                .zip(chip)
++                .map(|((shown, advertising), c)| shown & (!advertising | c))
++                .collect(),
++            Self::LeStates => shadow.iter().zip(chip).map(|(s, c)| s & c).collect(),
+             Self::Commands => shadow
+                 .iter()
+                 .zip(LENT_MASK)
+@@ -314,6 +331,39 @@
+     (0x201b, 28, 2, 2, HANDLE),        // LE Long Term Key Request Negative Reply
+ ];
+ 
++/// LE Set Advertising Enable (7.8.9).
++pub const SET_ADVERTISING_ENABLE: u16 = 0x200a;
++/// LE Read Supported States (7.8.27).
++const READ_SUPPORTED_STATES: u16 = 0x201c;
++/// Read Local Supported Commands (7.4.2).
++const READ_SUPPORTED_COMMANDS: u16 = 0x1002;
++
++/// The standard commands forwarded besides [`FORWARDED`] when the boot
++/// lends LE advertising (`--bluetooth-advertise`), as [`FORWARDED`] has
++/// them: the legacy advertising of 7.8.5-7.8.9, which macOS's Continuity
++/// services, AirDrop's sender among them, announce themselves with. Each is
++/// a radio procedure: a controller that refuses one (it may not advertise
++/// while it scans, say) tells the guest so, and stays lent.
++pub const ADVERTISING: &[(u16, u8, u8, u8, Forward)] = &[
++    (0x2006, 25, 5, 15, Forward::Procedure), // LE Set Advertising Parameters
++    (0x2007, 25, 6, 0, Forward::Procedure),  // LE Read Advertising Physical Channel Tx Power
++    (0x2008, 25, 7, 32, Forward::Procedure), // LE Set Advertising Data
++    (0x2009, 26, 0, 32, Forward::Procedure), // LE Set Scan Response Data
++    (SET_ADVERTISING_ENABLE, 26, 1, 1, Forward::Procedure),
++];
++
++/// The Supported Commands bits of [`ADVERTISING`].
++const ADVERTISING_MASK: [u8; 64] = {
++    let mut mask = [0; 64];
++    let mut i = 0;
++    while i < ADVERTISING.len() {
++        let (_, octet, bit, _, _) = ADVERTISING[i];
++        mask[octet as usize] |= 1 << bit;
++        i += 1;
++    }
++    mask
++};
++
+ /// The Supported Commands bits of [`FORWARDED`] and [`LENT`].
+ const FORWARD_MASK: [u8; 64] = {
+     let mut mask = [0; 64];
+@@ -375,6 +425,11 @@
+     }
+     assert!(REJECT_VOICE >> 10 != VENDOR_GROUP);
+     let mut i = 0;
++    while i < ADVERTISING.len() {
++        assert!(ADVERTISING[i].0 >> 10 != VENDOR_GROUP);
++        i += 1;
++    }
++    let mut i = 0;
+     while i < LENT.len() {
+         assert!(LENT[i].0 >> 10 != VENDOR_GROUP);
+         let mut j = 0;
+@@ -387,9 +442,10 @@
+ };
+ 
+ /// A command the host's controller may be sent: a standard command on
+-/// [`FORWARDED`], [`LENT`] or [`SCAN`], or the bridge's refusal of a voice
+-/// link, never a vendor one. [`forward`], [`scan_command`] and
+-/// [`reject_voice`] are its only makers.
++/// [`FORWARDED`], [`LENT`], [`ADVERTISING`] or [`SCAN`], or the bridge's
++/// refusal of a voice link, never a vendor one. [`forward`],
++/// [`forward_advertising`], [`scan_command`] and [`reject_voice`] are its
++/// only makers.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct ChipCommand(Vec<u8>);
+ 
+@@ -437,6 +493,33 @@
+     Some((ChipCommand(packet.to_vec()), kind))
+ }
+ 
++/// Whether `opcode` is on [`ADVERTISING`].
++pub fn advertises(opcode: u16) -> bool {
++    ADVERTISING.iter().any(|entry| entry.0 == opcode)
++}
++
++/// [`forward`] where the boot lends LE advertising: the commands of
++/// [`ADVERTISING`] go to the controller too, and the guest is shown only
++/// the advertising commands and the states the controller has.
++pub fn forward_advertising(packet: &[u8]) -> Option<(ChipCommand, Forward)> {
++    let opcode = u16::from_le_bytes([*packet.first()?, *packet.get(1)?]);
++    let entry = ADVERTISING
++        .iter()
++        .find(|entry| entry.0 == opcode)
++        .map(|&(_, _, _, length, kind)| (length, kind))
++        .or_else(|| {
++            (opcode == READ_SUPPORTED_STATES).then_some((0, Forward::Merge(Merge::LeStates)))
++        });
++    match entry {
++        Some((length, kind)) => (packet.len() == 3 + usize::from(length) && packet[2] == length)
++            .then(|| (ChipCommand(packet.to_vec()), kind)),
++        None => forward(packet).map(|(command, kind)| match opcode {
++            READ_SUPPORTED_COMMANDS => (command, Forward::Merge(Merge::AdvertisingCommands)),
++            _ => (command, kind),
++        }),
++    }
++}
++
+ /// The guest's answer to `packet`, a whole command of [`LENT`] in `shape`,
+ /// when the controller cannot give it: Unknown Connection Identifier, with
+ /// the handle or address it names and the rest zero. After a fallback the
+--- base/crates/stela-soc/src/usb/hci/bridge/chip.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-soc/src/usb/hci/bridge/chip.rs	2026-12-26 02:54:05
+@@ -193,6 +193,10 @@
+     p.resize(1 + 6 + 248, 0);
+     event(REMOTE_NAME_REQUEST_COMPLETE, &p)
+ }
++
++/// Its advertising power, dBm, and LE states: all but bit 3's.
++pub const ADVERTISING_POWER: u8 = 0x07;
++pub const LE_STATES: [u8; 8] = [0xf7, 0xff, 0xff, 0xff, 0xff, 0x03, 0, 0];
+ 
+ /// An LE advertiser in range: ADV_IND whose data names it, and a scan
+ /// response.
+@@ -331,6 +335,9 @@
+     /// Whether it holds the buffers of the ACL data it takes, giving no
+     /// Number Of Completed Packets.
+     pub hold_acl: bool,
++    /// The advertising data on the air, their length first, while it
++    /// advertises.
++    pub on_air: Option<Vec<u8>>,
+     /// The random address the host set.
+     pub random_address: Option<[u8; 6]>,
+     /// The peer's IO capability, OOB flag and authentication requirements,
+@@ -372,6 +379,7 @@
+             le_features: LE_FEATURES,
+             accept_list: 8,
+             hold_acl: false,
++            on_air: None,
+             random_address: None,
+             peer_io: [0x03, 0x00, 0x00],
+         }
+@@ -410,6 +418,20 @@
+ 
+     fn by_peer(&self, peer: &[u8]) -> Option<Connection> {
+         self.connections.iter().copied().find(|c| c.peer == peer)
++    }
++
++    /// The central `peer` connects to what it advertises, which ends the
++    /// advertising: LE Connection Complete in the peripheral's role.
++    pub fn central_connects(&mut self, peer: [u8; 6]) -> u16 {
++        assert!(self.on_air.take().is_some(), "nothing is advertised");
++        let connection = self.connect(peer, true);
++        let mut q = vec![0x01, SUCCESS];
++        q.extend_from_slice(&connection.handle.to_le_bytes());
++        q.extend_from_slice(&[0x01, 0x01]);
++        q.extend_from_slice(&peer);
++        q.extend_from_slice(&[0x18, 0, 0, 0, 0xf4, 0x01, 0]);
++        self.schedule(RESPONSE, Tag::Connection, event(LE_META, &q));
++        connection.handle
+     }
+ 
+     /// A new connection to `peer`.
+@@ -605,6 +627,7 @@
+                 self.written.clear();
+                 self.scheduled.clear();
+                 self.scanning = None;
++                self.on_air = None;
+                 self.connections.clear();
+                 self.random_address = None;
+                 self.local_name = vec![0; 248];
+@@ -836,6 +859,21 @@
+                 vec![self.status(opcode, SUCCESS)]
+             }
+             0x200e => vec![self.complete(opcode, COMMAND_DISALLOWED, &[])],
++            // Legacy advertising (7.8.5-7.8.9): its parameters do not
++            // change while it runs.
++            0x2006 if self.on_air.is_some() => {
++                vec![self.complete(opcode, COMMAND_DISALLOWED, &[])]
++            }
++            0x2006 | 0x2008 | 0x2009 => {
++                self.written.push((opcode, p));
++                self.ok(opcode, &[])
++            }
++            0x2007 => self.ok(opcode, &[ADVERTISING_POWER]),
++            0x200a => {
++                self.on_air = (p[0] == 1).then(|| self.stored(0x2008, &[0; 32]));
++                self.ok(opcode, &[])
++            }
++            0x201c => self.ok(opcode, &LE_STATES),
+             0x2003 => self.ok(opcode, &self.le_features),
+             // LE Set Scan Parameters (7.8.10): not while scanning.
+             0x200b => {
+--- base/crates/stela-soc/src/usb/hci/bridge/replay.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-soc/src/usb/hci/bridge/replay.rs	2026-12-26 02:54:05
+@@ -26,6 +26,7 @@
+ };
+ use alloc::{string::ToString, vec, vec::Vec};
+ 
++mod advertising;
+ mod pairing;
+ 
+ const ADDRESS: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x02];
+--- base/crates/stela-soc/src/usb/hci/bridge/replay/advertising.rs	1969-12-31 18:00:00
++++ airdrop/crates/stela-soc/src/usb/hci/bridge/replay/advertising.rs	2026-12-26 03:07:42
+@@ -0,0 +1,174 @@
++//! The guest's LE advertising on a lent controller
++//! (`--bluetooth-advertise`): what reaches the air, a central that connects
++//! to it, and each way the controller can refuse. The advertising is Core
++//! v5.4's legacy commands; its data here is a made-up manufacturer record,
++//! as nothing in the bridge reads it. Whether bluetoothd 26B123 advertises
++//! with these commands on this board is UNVERIFIED: its start-up fixture
++//! only reads the advertising power (0x2007) and the LE states (0x201C).
++use super::*;
++
++const PEER: [u8; 6] = [9, 8, 7, 6, 5, 0x44];
++/// ADV_IND every 100 ms from the random address on all three channels.
++const PARAMETERS: [u8; 15] = [0xa0, 0, 0xa0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0];
++const RANDOM: [u8; 6] = [1, 2, 3, 4, 5, 0x46];
++const ON: [u8; 1] = [1];
++const OFF: [u8; 1] = [0];
++
++/// Advertising data: flags and a manufacturer record of the test company
++/// 0xFFFF, padded as the command has it.
++fn data() -> Vec<u8> {
++    let mut data = vec![10, 2, 1, 6, 6, 0xff, 0xff, 0xff, 1, 2, 3];
++    data.resize(32, 0);
++    data
++}
++
++/// A rig that lends the advertising, its guest started.
++fn lent(chip: Chip) -> Rig {
++    let mut rig = Rig::new(chip);
++    rig.hci.lend_advertising();
++    for command in commands(BRING_UP) {
++        rig.command(&command);
++    }
++    assert_eq!(rig.hci.fallback(), None);
++    rig
++}
++
++/// The status of the answer to `opcode`.
++fn sent(rig: &mut Rig, opcode: u16, parameters: &[u8]) -> u8 {
++    let events = rig.command(&packet(opcode, parameters));
++    let answer = events.iter().find(|e| answers(e, opcode)).unwrap();
++    summary(answer).1
++}
++
++/// The guest sets up advertising and starts it: the start's status.
++fn advertise(rig: &mut Rig) -> u8 {
++    assert_eq!(sent(rig, 0x2005, &RANDOM), 0);
++    assert_eq!(sent(rig, 0x2006, &PARAMETERS), 0);
++    assert_eq!(sent(rig, 0x2008, &data()), 0);
++    assert_eq!(sent(rig, 0x2009, &[0; 32]), 0);
++    sent(rig, 0x200a, &ON)
++}
++
++#[test]
++fn advertising_goes_on_the_air_and_off_again_when_it_is_lent() {
++    let mut rig = lent(Chip::new());
++    assert_eq!(advertise(&mut rig), 0);
++    assert_eq!(rig.chip.on_air, Some(data()));
++    assert_eq!(rig.chip.random_address, Some(RANDOM));
++    // It runs beside the guest's scan.
++    rig.command(&MAIN_CORE);
++    rig.command(&SCAN_START);
++    assert!(rig.chip.on_air.is_some());
++    rig.command(&SCAN_STOP);
++    assert_eq!(sent(&mut rig, 0x200a, &OFF), 0);
++    assert_eq!(rig.chip.on_air, None);
++    assert_eq!(rig.hci.fallback(), None);
++    let counters = rig.hci.bridge_counters().unwrap();
++    assert_eq!(
++        (
++            counters.le_advertising_starts,
++            counters.le_advertising_refused
++        ),
++        (1, 0)
++    );
++    let notes: Vec<_> = rig
++        .hci
++        .take_notes()
++        .iter()
++        .map(ToString::to_string)
++        .collect();
++    let said: Vec<_> = notes.iter().filter(|n| n.contains("advertising")).collect();
++    assert_eq!(
++        said,
++        ["advertising: the controller runs the guest's LE advertising"]
++    );
++}
++
++/// The default: no advertising command reaches the controller.
++#[test]
++fn advertising_stays_off_the_air_unless_it_is_lent() {
++    let mut rig = Rig::started(Chip::new());
++    assert_eq!(advertise(&mut rig), 0);
++    assert_eq!(rig.chip.on_air, None);
++    assert!(rig.chip.opcodes().iter().all(|&op| !policy::advertises(op)));
++}
++
++/// The guest is told the controller's own power, and no command or state
++/// the controller lacks.
++#[test]
++fn the_guest_is_shown_only_the_advertising_the_controller_has() {
++    let mut chip = Chip::new();
++    chip.commands[26] &= !(1 << 1);
++    let mut rig = lent(chip);
++    let answer = |rig: &mut Rig, op| {
++        let events = rig.command(&packet(op, &[]));
++        events.into_iter().find(|e| answers(e, op)).unwrap()[6..].to_vec()
++    };
++    assert_eq!(answer(&mut rig, 0x2007), [chip::ADVERTISING_POWER]);
++    assert_eq!(answer(&mut rig, 0x201c), [0xf7, 0xff, 3, 0, 0, 0, 0, 0]);
++    let commands = answer(&mut rig, 0x1002);
++    assert_eq!(commands[26] & 1 << 1, 0, "no advertising enable");
++    assert_ne!(commands[25] & 1 << 5, 0, "advertising parameters");
++}
++
++/// A central connects: the advertising ends for the guest and the shadow,
++/// the connection's data cross both ways, and the guest can advertise
++/// again.
++#[test]
++fn a_central_that_connects_is_a_connection_and_the_guest_advertises_again() {
++    let mut rig = lent(Chip::new());
++    assert_eq!(advertise(&mut rig), 0);
++    let handle = rig.chip.central_connects(PEER);
++    let events = rig.run(20);
++    assert_eq!(events.len(), 1);
++    assert_eq!(events[0][..3], [0x3e, 19, 1]);
++    assert_eq!(events[0][6], 1, "the peripheral's role");
++    assert_eq!(rig.hci.bridge_counters().unwrap().connections, 1);
++    let [low, high] = handle.to_le_bytes();
++    rig.chip.acl.clear();
++    let data = [low, high, 3, 0, 0xaa, 0xbb, 0xcc];
++    rig.acl_out(&data);
++    rig.run(5);
++    assert_eq!(rig.chip.acl, [data], "the guest's data reach the central");
++    rig.chip.inject_acl(data.to_vec());
++    rig.run(5);
++    assert_eq!(rig.acl_in(), [data], "and the central's the guest");
++    // The shadow no longer advertises, so it takes new parameters.
++    assert_eq!(sent(&mut rig, 0x2006, &PARAMETERS), 0);
++    assert_eq!(sent(&mut rig, 0x200a, &ON), 0);
++    assert!(rig.chip.on_air.is_some());
++    assert_eq!(rig.hci.fallback(), None);
++}
++
++/// A controller that refuses the start: the guest is told so, nothing is
++/// on the air, and the controller stays lent and can start later.
++#[test]
++fn a_refused_start_reaches_the_guest_and_the_controller_stays_lent() {
++    let mut chip = Chip::new();
++    chip.refuse = Some((0x200a, 1, 0x0c));
++    let mut rig = lent(chip);
++    assert_eq!(advertise(&mut rig), 0x0c);
++    rig.chip.on_air = None;
++    assert_eq!(rig.hci.fallback(), None);
++    let counters = rig.hci.bridge_counters().unwrap();
++    assert_eq!(counters.le_advertising_refused, 1);
++    // The shadow does not advertise either: a new address is taken.
++    assert_eq!(advertise(&mut rig), 0);
++    assert_eq!(rig.chip.on_air, Some(data()));
++}
++
++/// What the module refuses never reaches the controller: parameters while
++/// it advertises, and an address only LL privacy generates.
++#[test]
++fn advertising_the_module_refuses_is_not_the_controllers() {
++    let mut rig = lent(Chip::new());
++    let mut private = PARAMETERS;
++    private[5] = 2;
++    let before = rig.chip.received.len();
++    assert_eq!(sent(&mut rig, 0x2006, &private), 0x11);
++    assert_eq!(rig.chip.received.len(), before);
++    assert_eq!(advertise(&mut rig), 0);
++    let before = rig.chip.received.len();
++    assert_eq!(sent(&mut rig, 0x2006, &PARAMETERS), 0x0c);
++    assert_eq!(rig.chip.received.len(), before);
++}
+--- base/crates/stela-soc/src/usb/hci/bridge/replay/pairing.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-soc/src/usb/hci/bridge/replay/pairing.rs	2026-12-26 02:54:16
+@@ -62,7 +62,7 @@
+ 
+ impl Rig {
+     /// The guest sends ACL `data` on its bulk OUT pipe.
+-    fn acl_out(&mut self, data: &[u8]) {
++    pub(super) fn acl_out(&mut self, data: &[u8]) {
+         for chunk in data.chunks(512) {
+             let mut chunk = chunk.to_vec();
+             let reply = self.hci.packet(ACL_OUT, Token::Out, &mut chunk).unwrap();
+@@ -71,7 +71,7 @@
+     }
+ 
+     /// The ACL packets the guest reads now, each in its USB packets.
+-    fn acl_in(&mut self) -> Vec<Vec<u8>> {
++    pub(super) fn acl_in(&mut self) -> Vec<Vec<u8>> {
+         let (mut packets, mut packet) = (Vec::new(), Vec::new());
+         loop {
+             let mut buffer = [0; 512];
+--- base/crates/stela-soc/src/machine/usb.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-soc/src/machine/usb.rs	2026-12-26 02:54:05
+@@ -363,6 +363,14 @@
+     pub fn bluetooth_capture(&mut self) {
+         if let Some(hci) = self.usb_bluetooth() {
+             hci.capture();
++        }
++    }
++
++    /// Lends the guest the host controller's LE advertising too
++    /// (`--bluetooth-advertise`); nothing unless a controller is lent.
++    pub fn bluetooth_advertise(&mut self) {
++        if let Some(hci) = self.usb_bluetooth() {
++            hci.lend_advertising();
+         }
+     }
+ 
+--- base/crates/stela-boot-core/src/options.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-boot-core/src/options.rs	2026-12-26 02:54:05
+@@ -150,6 +150,9 @@
+ pub const USB4_APPROVE: &str = "--usb4-approve";
+ pub const BLUETOOTH_TRACE: &str = "--bluetooth-trace";
+ pub const BLUETOOTH_LEND: &str = "--bluetooth-lend";
++/// Puts the guest's LE advertising on the air through the lent controller
++/// ([`Options::bluetooth_advertise`]). Off until it is proven on hardware.
++pub const BLUETOOTH_ADVERTISE: &str = "--bluetooth-advertise";
+ /// Presents the guest Apple's PCIe root complex with the BCM4387 Wi-Fi
+ /// function on port 0, so macOS's own Wi-Fi drivers bind, whatever the
+ /// guest network's adapter ([`Options::wifi_native`]). A boot whose guest
+@@ -910,6 +913,10 @@
+     /// when the host's fails or stalls (`--bluetooth-lend`). Without it the
+     /// guest gets the model alone.
+     pub bluetooth_lend: bool,
++    /// Run the guest's LE advertising on the lent controller
++    /// (`--bluetooth-advertise`, experimental). Without it the model accepts
++    /// the advertising and nothing goes on the air.
++    pub bluetooth_advertise: bool,
+     /// Present the guest J473AP's PCIe root complex (`apcie,t8112`) with
+     /// port 0 and the modeled BCM4387 Wi-Fi function behind it whatever the
+     /// guest network's adapter (`--wifi-native`). Without it the chip is
+@@ -1216,6 +1223,7 @@
+             trackpad: None,
+             bluetooth_trace: false,
+             bluetooth_lend: false,
++            bluetooth_advertise: false,
+             wifi_native: false,
+             wifi_native_port: false,
+             no_wifi_native: false,
+@@ -1933,6 +1941,7 @@
+         line.flag("--input", self.input)?;
+         line.value(TRACKPAD, self.trackpad.map(GuestTrackpad::name))?;
+         line.flag(BLUETOOTH_LEND, self.bluetooth_lend)?;
++        line.flag(BLUETOOTH_ADVERTISE, self.bluetooth_advertise)?;
+         line.flag(BLUETOOTH_TRACE, self.bluetooth_trace)?;
+         line.flag(WIFI_NATIVE, self.wifi_native)?;
+         line.flag(WIFI_NATIVE_PORT, self.wifi_native_port)?;
+--- base/crates/stela-boot-core/src/guest_bluetooth.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-boot-core/src/guest_bluetooth.rs	2026-12-26 02:54:05
+@@ -58,6 +58,18 @@
+         "BLUETOOTH LEND the guest's controller is {location} behind Apple's module; \
+          it falls back to the model on failure\n"
+     )
++}
++
++/// The line for a boot that asks for the guest's LE advertising on the
++/// air (`--bluetooth-advertise`), which only a lent controller can give.
++pub fn advertise_line(lent: bool) -> &'static str {
++    if lent {
++        "BLUETOOTH LEND the guest's LE advertising goes on the air (experimental): nearby \
++         devices can see and connect to what macOS advertises\n"
++    } else {
++        "BLUETOOTH LEND no advertising: no host Bluetooth controller is lent, so nothing macOS \
++         advertises goes on the air\n"
++    }
+ }
+ 
+ /// Whether the log says the `scan`th LE scan of a lent controller starting
+@@ -237,7 +249,17 @@
+         assert_eq!(line.matches('\n').count(), 1);
+     }
+ 
++    /// `--bluetooth-advertise` says what it does, or why it does nothing.
+     #[test]
++    fn advertising_is_named_whether_or_not_a_controller_is_lent() {
++        assert!(advertise_line(true).contains("goes on the air (experimental)"));
++        assert!(advertise_line(false).contains("no host Bluetooth controller is lent"));
++        for line in [advertise_line(true), advertise_line(false)] {
++            assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
++        }
++    }
++
++    #[test]
+     fn a_host_controller_is_named_as_not_lent_and_a_boot_without_input_says_nothing() {
+         let line = model_line(true, true).expect("reported");
+         assert!(line.contains("controller is not lent"));
+--- base/crates/stela-boot-core/src/options/parse.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-boot-core/src/options/parse.rs	2026-12-26 02:54:05
+@@ -361,6 +361,7 @@
+             }
+             BLUETOOTH_TRACE => options.bluetooth_trace = true,
+             BLUETOOTH_LEND => options.bluetooth_lend = true,
++            BLUETOOTH_ADVERTISE => options.bluetooth_advertise = true,
+             WIFI_NATIVE => options.wifi_native = true,
+             WIFI_NATIVE_PORT => options.wifi_native_port = true,
+             NO_WIFI_NATIVE => options.no_wifi_native = true,
+--- base/crates/stela-boot-core/src/options/tests.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-boot-core/src/options/tests.rs	2026-12-26 02:54:05
+@@ -854,6 +854,19 @@
+     assert_eq!(options.to_string(), line);
+ }
+ 
++/// Advertising is off unless asked for, also where a boot with `--input`
++/// lends the controller by default.
++#[test]
++fn bluetooth_advertising_round_trips_and_no_default_turns_it_on() {
++    let mut plain = round_trip("--system --input");
++    plain.apply_feature_defaults();
++    assert!(plain.bluetooth_lend && !plain.bluetooth_advertise);
++    let line = format!("--system --storage {DISK} --input {BLUETOOTH_ADVERTISE}");
++    let options = round_trip(&line);
++    assert!(options.bluetooth_advertise);
++    assert_eq!(options.to_string(), line);
++}
++
+ /// The guest's PCIe Wi-Fi path is off unless asked for, even with
+ /// `--input`, and either stage survives the line a setup writes.
+ #[test]
+--- base/crates/stela-boot-core/src/options/tests/fork_lines.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-boot-core/src/options/tests/fork_lines.rs	2026-12-26 03:07:42
+@@ -99,7 +99,7 @@
+     value(option) == "on"
+ }
+ 
+-fn forks() -> [Fork; 32] {
++fn forks() -> [Fork; 33] {
+     [
+         Fork {
+             valid: &["--acpi-hardware"],
+@@ -333,6 +333,12 @@
+             set: |o, _| o.no_audio = true,
+             bad: &[],
+             duplicate: Some(Error::DuplicateNoAudio),
++        },
++        Fork {
++            valid: &["--bluetooth-advertise"],
++            set: |o, _| o.bluetooth_advertise = true,
++            bad: &[],
++            duplicate: None,
+         },
+         Fork {
+             valid: &["--no-bluetooth-lend"],
+--- base/crates/stela-boot/src/engine/bluetooth.rs	2026-12-24 15:37:50
++++ airdrop/crates/stela-boot/src/engine/bluetooth.rs	2026-12-26 02:54:05
+@@ -150,6 +150,9 @@
+     trace: Vec<UsbBluetoothTrace>,
+     /// Whether the function is still to be asked for its capture.
+     capture: bool,
++    /// Whether the function is still to be lent the controller's LE
++    /// advertising (`--bluetooth-advertise`).
++    advertise: bool,
+     /// The packets it captured, to report.
+     captured: Vec<UsbBluetoothCaptured>,
+     /// Whether the controller is lent behind Apple's module.
+@@ -335,6 +338,7 @@
+             reported_commands: 0,
+             trace: Vec::new(),
+             capture: false,
++            advertise: false,
+             captured: Vec::new(),
+             lent: false,
+             lend: None,
+@@ -362,6 +366,7 @@
+             reported_commands: 0,
+             trace: Vec::new(),
+             capture: false,
++            advertise: false,
+             captured: Vec::new(),
+             lent: false,
+             lend: None,
+@@ -423,6 +428,11 @@
+             let line = stela_boot_core::guest_bluetooth::TRACE_LINE;
+             output::arguments(format_args!("{line}"));
+         }
++        if options.bluetooth_advertise {
++            guest.advertise = guest.lent;
++            let line = stela_boot_core::guest_bluetooth::advertise_line(guest.lent);
++            output::arguments(format_args!("{line}"));
++        }
+         Some(guest)
+     }
+ 
+@@ -475,6 +485,9 @@
+         if core::mem::take(&mut self.capture) {
+             devices.bluetooth_capture();
+         }
++        if core::mem::take(&mut self.advertise) {
++            devices.bluetooth_advertise();
++        }
+         self.trace.extend(devices.bluetooth_trace());
+         self.captured.extend(devices.bluetooth_captured());
+         let packets = core::iter::from_fn(|| devices.bluetooth_take()).collect();

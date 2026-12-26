@@ -1,0 +1,607 @@
+diff -ruN base/crates/stela-boot/src/engine/gpu/display.rs graphics/crates/stela-boot/src/engine/gpu/display.rs
+--- base/crates/stela-boot/src/engine/gpu/display.rs	2026-12-24 15:37:50
++++ graphics/crates/stela-boot/src/engine/gpu/display.rs	2026-12-26 02:30:52
+@@ -846,6 +846,7 @@
+     if taken.is_some() {
+         return;
+     }
++    kms::set_shrinking(bound.iter().any(|gpu| shrinks(&gpu.drm)));
+     for (index, bound_gpu) in bound.iter().enumerate().skip(first) {
+         let name = &bound_gpu.name;
+         let Some(fd) = client::minor(index).and_then(client::open_node) else {
+@@ -942,6 +943,14 @@
+             }
+         }
+     }
++}
++
++/// Whether the picture is shrunk onto monitors smaller than it on this GPU:
++/// a Lenovo laptop's Radeon 860M (Krackan Point, DCN 3.5), whose 1920x1200
++/// panel gives the size and would leave a 1920x1080 monitor connected later
++/// dark. Other GPUs keep such a monitor dark.
++fn shrinks(gpu: &client::DrmDevice) -> bool {
++    (gpu.vendor, gpu.device, gpu.subsystem_vendor) == (0x1002, 0x1114, 0x17aa)
+ }
+ 
+ /// The displays [`kms::screens`] read, as the choice of a size sees them;
+diff -ruN base/crates/stela-driver-gpu/src/metal/kms/tests/scaling.rs graphics/crates/stela-driver-gpu/src/metal/kms/tests/scaling.rs
+--- base/crates/stela-driver-gpu/src/metal/kms/tests/scaling.rs	2026-12-24 15:37:50
++++ graphics/crates/stela-driver-gpu/src/metal/kms/tests/scaling.rs	2026-12-26 02:30:52
+@@ -428,3 +428,124 @@
+     assert_eq!(scaled_mode(&native, (3840, 2160)), None);
+     assert_eq!(scaled_mode(&native, (0, 1040)), None);
+ }
++
++/// The laptop's panel, 1920x1200, gives the picture; a monitor in
++/// `native` is connected to the second output later.
++fn panel_and(native: ModeInfo) -> Card {
++    let mut card = Card::new(vec![native]);
++    card.driver = b"amdgpu";
++    card.first = vec![at(1920, 1200, PREFERRED, 60)];
++    card.first_connected = true;
++    card.connected = false;
++    card
++}
++
++/// One test, as the ask holds for the whole process: no other test here
++/// connects a smaller monitor to amdgpu.
++#[test]
++fn amdgpu_shrinks_the_picture_onto_a_smaller_monitor_when_asked() {
++    let small = at(1920, 1080, PREFERRED, 60);
++    let tried = |card: &mut Card| {
++        let mut display = Display::take(card, (1920, 1200)).unwrap();
++        display.drm.connected = true;
++        for _ in 0..RESTORE_TRIES {
++            display.watch();
++        }
++        display.outputs()
++    };
++    // Not asked: dark.
++    let mut card = panel_and(small);
++    assert_eq!(tried(&mut card), 1);
++    assert_eq!((card.set, card.universal), (None, false));
++
++    set_shrinking(true);
++    // Another driver: dark.
++    let mut other = panel_and(small);
++    other.driver = b"nouveau";
++    assert_eq!(tried(&mut other), 1);
++    assert_eq!((other.set, other.universal), (None, false));
++    // Wider than the picture, which no framebuffer covers: dark.
++    let mut wide = panel_and(at(2560, 1080, PREFERRED, 60));
++    assert_eq!(tried(&mut wide), 1);
++    assert_eq!(wide.set, None);
++    // A refused plane turns the controller off again; the panel stays.
++    let mut refused = panel_and(small);
++    refused.plane_error = Some(-34);
++    assert_eq!(tried(&mut refused), 1);
++    assert_eq!(refused.set, None);
++    assert!(refused.set_40.is_some());
++
++    // Asked: the monitor's own mode, the whole picture in its middle.
++    let mut card = panel_and(small);
++    let place = [96, 0, 1728, 1080];
++    let whole = [0, 0, 1920 << 16, 1200 << 16];
++    {
++        let mut display = Display::take(&mut card, (1920, 1200)).unwrap();
++        display.drm.connected = true;
++        let joined = Watched {
++            joined: 1,
++            scaled: 1,
++            ..Watched::default()
++        };
++        assert_eq!(display.watch(), joined);
++        assert_eq!((display.outputs(), display.size()), (2, (1920, 1200)));
++        let scaled: Vec<Scaled> = display.scaled().collect();
++        assert_eq!(
++            scaled,
++            [Scaled {
++                native: (1920, 1080),
++                picture: (1728, 1080)
++            }]
++        );
++        let front = display.buffers[0].framebuffer;
++        assert_eq!(display.drm.set, Some((small, front)));
++        assert_eq!(display.drm.planes_set, [(81, 41, front, place, whole)]);
++
++        // A frame reaches both by flips alone.
++        display.present(&vec![7; 1920 * 1200 * 4]).unwrap();
++        assert_eq!(display.drm.flips, display.drm.flips_40);
++        assert_eq!(display.drm.flips.len(), 1);
++        assert_eq!(display.drm.planes_set.len(), 1);
++
++        // A wake sets the mode again, and the plane after it.
++        display.set_power(false).unwrap();
++        assert_eq!(display.drm.set, None);
++        display.set_power(true).unwrap();
++        let front = display.buffers[0].framebuffer;
++        assert_eq!(display.drm.set, Some((small, front)));
++        assert_eq!(display.drm.planes_set[1..], [(81, 41, front, place, whole)]);
++
++        // Connected again, it is shrunk again, not shown as a corner.
++        display.drm.connected = false;
++        assert_eq!(display.watch().lost, 1);
++        display.drm.connected = true;
++        let watched = display.watch();
++        assert_eq!((watched.restored, watched.scaled), (1, 1));
++        assert_eq!(display.drm.planes_set.len(), 3);
++
++        // Replaced by a monitor that has the size: unscaled, no plane set.
++        display.drm.connected = false;
++        assert_eq!(display.watch().lost, 1);
++        display.drm.modes = vec![at(1920, 1200, PREFERRED, 60)];
++        display.drm.connected = true;
++        let watched = display.watch();
++        assert_eq!((watched.restored, watched.scaled), (1, 0));
++        assert_eq!(display.drm.planes_set.len(), 3);
++
++        // The panel itself, the first output, never takes a smaller mode.
++        display.drm.first_connected = false;
++        assert_eq!(display.watch().lost, 1);
++        display.drm.first = vec![small];
++        display.drm.first_connected = true;
++        for _ in 1..RESTORE_TRIES {
++            assert_eq!(display.watch(), Watched::default());
++        }
++        let watched = display.watch();
++        assert_eq!((watched.modeless, watched.smaller), (1, 1));
++        assert_eq!(display.drm.planes_set.len(), 3);
++        let _node = display.release();
++    }
++    assert_eq!((card.set, card.set_40), (None, None));
++    assert_eq!(card.property_requests(), 0);
++    set_shrinking(false);
++}
+diff -ruN base/crates/stela-driver-gpu/src/metal/kms/tests.rs graphics/crates/stela-driver-gpu/src/metal/kms/tests.rs
+--- base/crates/stela-driver-gpu/src/metal/kms/tests.rs	2026-12-24 15:37:50
++++ graphics/crates/stela-driver-gpu/src/metal/kms/tests.rs	2026-12-26 02:30:52
+@@ -124,6 +124,14 @@
+     lit_scaling: Vec<(u32, u64)>,
+     /// amdgpu GEM buffers made: their bytes, domains and flags.
+     gem_created: Vec<(u64, u64, u64)>,
++    /// The client asked for primary planes. Plane 80 is controller 40's
++    /// primary, 81 controller 41's, 82 an overlay no controller shows.
++    universal: bool,
++    /// Each plane set: the plane, its controller and framebuffer, its place
++    /// on the raster, and the framebuffer's part it shows, in 16.16.
++    planes_set: Vec<(u32, u32, u32, [i64; 4], [u32; 4])>,
++    /// What every plane set answers instead.
++    plane_error: Option<i64>,
+ }
+ 
+ impl Card {
+@@ -175,6 +183,9 @@
+             scaling_error: None,
+             lit_scaling: Vec::new(),
+             gem_created: Vec::new(),
++            universal: false,
++            planes_set: Vec::new(),
++            plane_error: None,
+         }
+     }
+ 
+@@ -292,6 +303,53 @@
+                     assert_ne!(framebuffer.pitches[0], 0);
+                     framebuffer.id = self.id();
+                 }
++                SET_CLIENT_CAP => {
++                    let cap = &*argument.cast::<ClientCap>();
++                    assert_eq!((cap.capability, cap.value), (UNIVERSAL_PLANES, 1));
++                    self.universal = true;
++                }
++                GET_PLANES => {
++                    let resources = &mut *argument.cast::<PlaneResources>();
++                    let planes: &[u32] = if self.universal { &[82, 80, 81] } else { &[82] };
++                    // Linux writes as many as fit.
++                    let fit = planes.len().min(resources.count as usize);
++                    ptr::copy_nonoverlapping(planes.as_ptr(), resources.planes as *mut u32, fit);
++                    resources.count = planes.len() as u32;
++                }
++                GET_PLANE => {
++                    let plane = &mut *argument.cast::<Plane>();
++                    let (crtc, set) = match plane.id {
++                        80 => (40, self.set_40),
++                        81 => (41, self.set),
++                        82 => (0, None),
++                        other => panic!("plane {other}"),
++                    };
++                    plane.crtc = if set.is_some() { crtc } else { 0 };
++                    plane.framebuffer = set.map_or(0, |(_, framebuffer)| framebuffer);
++                }
++                SET_PLANE => {
++                    let set = &*argument.cast::<SetPlane>();
++                    if let Some(error) = self.plane_error {
++                        return error;
++                    }
++                    self.planes_set.push((
++                        set.plane,
++                        set.crtc,
++                        set.framebuffer,
++                        [
++                            set.x.into(),
++                            set.y.into(),
++                            set.width.into(),
++                            set.height.into(),
++                        ],
++                        [
++                            set.source_x,
++                            set.source_y,
++                            set.source_width,
++                            set.source_height,
++                        ],
++                    ));
++                }
+                 MAP_DUMB => (*argument.cast::<MapDumb>()).offset = 0x1000,
+                 SET_CRTC => {
+                     let crtc = &*argument.cast::<Crtc>();
+@@ -480,6 +538,10 @@
+     assert_eq!(GET_PROPERTY, 0xc040_64aa);
+     assert_eq!(OBJECT_PROPERTIES, 0xc020_64b9);
+     assert_eq!(SET_OBJECT_PROPERTY, 0xc018_64ba);
++    assert_eq!(SET_CLIENT_CAP, 0x4010_640d);
++    assert_eq!(GET_PLANES, 0xc010_64b5);
++    assert_eq!(GET_PLANE, 0xc020_64b6);
++    assert_eq!(SET_PLANE, 0xc030_64b7);
+ }
+ 
+ #[test]
+diff -ruN base/crates/stela-driver-gpu/src/metal/kms.rs graphics/crates/stela-driver-gpu/src/metal/kms.rs
+--- base/crates/stela-driver-gpu/src/metal/kms.rs	2026-12-24 15:37:50
++++ graphics/crates/stela-driver-gpu/src/metal/kms.rs	2026-12-26 02:34:09
+@@ -15,7 +15,9 @@
+ //! "scaling mode" connector property set to "Full aspect", as `xrandr`
+ //! sets it. Only enlarging is asked, as a laptop panel's scaler does with a
+ //! smaller mode; an output whose native size is smaller than the picture in
+-//! either direction, or that offers no such property, stays dark. The output
++//! either direction, or that offers no such property, stays dark. Where
++//! [`set_shrinking`] asks it, amdgpu's planes shrink the picture onto an
++//! output no larger than it in either direction. The output
+ //! the firmware lit, which the driver reads back as the connector's current
+ //! encoder, wins ties, then DRM's order, and gives the picture its size,
+ //! its rates and the monitor's name; when the driver refuses its mode set,
+@@ -84,6 +86,13 @@
+ const SET_OBJECT_PROPERTY: u32 = request::<SetProperty>(0xba);
+ const GET_BLOB: u32 = request::<Blob>(0xac);
+ const VERSION: u32 = request::<Version>(0x00);
++/// `DRM_IOCTL_SET_CLIENT_CAP`, which only writes: `_IOW`.
++const SET_CLIENT_CAP: u32 = request::<ClientCap>(0x0d) & !(2 << 30);
++const GET_PLANES: u32 = request::<PlaneResources>(0xb5);
++const GET_PLANE: u32 = request::<Plane>(0xb6);
++const SET_PLANE: u32 = request::<SetPlane>(0xb7);
++/// `DRM_CLIENT_CAP_UNIVERSAL_PLANES`: Linux lists primary planes too.
++const UNIVERSAL_PLANES: u64 = 2;
+ const PRIME_HANDLE_TO_FD: u32 = request::<PrimeHandle>(0x2d);
+ /// `DRM_IOCTL_AMDGPU_GEM_CREATE`, `DRM_COMMAND_BASE + DRM_AMDGPU_GEM_CREATE`.
+ const AMDGPU_GEM_CREATE: u32 = request::<AmdgpuGemCreate>(0x40);
+@@ -262,6 +271,66 @@
+     SYSTEM_SCANOUT.store(on, core::sync::atomic::Ordering::Relaxed);
+ }
+ 
++/// Whether an amdgpu display shrinks the picture onto a smaller monitor
++/// ([`set_shrinking`]).
++static SHRINKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++
++/// Have an amdgpu display show the picture on a monitor smaller than it,
++/// shrunk by the display engine, from here on. Without this, and on every
++/// other driver, such a monitor stays dark.
++pub fn set_shrinking(on: bool) {
++    SHRINKING.store(on, core::sync::atomic::Ordering::Relaxed);
++}
++
++/// `struct drm_set_client_cap`.
++#[derive(Clone, Copy, Debug, Default)]
++#[repr(C)]
++struct ClientCap {
++    capability: u64,
++    value: u64,
++}
++
++/// `struct drm_mode_get_plane_res`.
++#[derive(Clone, Copy, Debug, Default)]
++#[repr(C)]
++struct PlaneResources {
++    planes: u64,
++    count: u32,
++}
++
++/// `struct drm_mode_get_plane`.
++#[derive(Clone, Copy, Debug, Default)]
++#[repr(C)]
++struct Plane {
++    id: u32,
++    crtc: u32,
++    framebuffer: u32,
++    possible_crtcs: u32,
++    gamma_size: u32,
++    format_count: u32,
++    formats: u64,
++}
++
++/// `struct drm_mode_set_plane`: where on the controller's raster the plane
++/// lies, and the part of the framebuffer it shows in 16.16 fixed point, its
++/// height before its width.
++#[derive(Clone, Copy, Debug, Default)]
++#[repr(C)]
++struct SetPlane {
++    plane: u32,
++    crtc: u32,
++    framebuffer: u32,
++    flags: u32,
++    x: i32,
++    y: i32,
++    width: u32,
++    height: u32,
++    source_x: u32,
++    source_y: u32,
++    source_height: u32,
++    source_width: u32,
++}
++
+ /// `struct drm_mode_destroy_dumb`.
+ #[derive(Clone, Copy, Debug, Default)]
+ #[repr(C)]
+@@ -440,7 +509,8 @@
+     encoder: u32,
+     /// The mode the controller is set to, of the display's size. A scaled
+     /// output's is another output's mode, which the driver takes as the
+-    /// picture's size and timing only.
++    /// picture's size and timing only; a shrinking output's is its native
++    /// mode ([`Scaling::property`]).
+     mode: ModeInfo,
+     /// The output runs its native mode, which its scaler fills.
+     scaling: Option<Scaling>,
+@@ -460,8 +530,11 @@
+ /// How a scaled output shows the picture.
+ #[derive(Clone, Copy, Debug)]
+ struct Scaling {
+-    /// The connector's "scaling mode" property.
+-    property: u32,
++    /// The connector's "scaling mode" property. `None` where the picture is
++    /// shrunk instead: the controller runs the native mode itself and its
++    /// primary plane shows the whole picture in part of it
++    /// ([`Display::shrink`]).
++    property: Option<u32>,
+     /// The mode the monitor runs.
+     native: ModeInfo,
+ }
+@@ -1402,8 +1475,9 @@
+ /// What an output after the first with `modes` on connector `id` runs to
+ /// show a picture of `size`, whose mode on the first output is `timing`:
+ /// its own mode of the size, else `timing` scaled to its native mode where
+-/// that is no smaller and the connector can scale. The connector's
+-/// properties are read only for that.
++/// that is no smaller and the connector can scale, else its native mode with
++/// the picture shrunk into it where [`shrinks`] allows. The connector's
++/// properties are read only for the second.
+ fn follow<D: Drm>(
+     drm: &mut D,
+     id: u32,
+@@ -1414,14 +1488,66 @@
+     Ok(match fit(modes, size) {
+         Fit::Mode(mode) => Follow::Run(mode, None),
+         Fit::Scaled(native) => match scaler(drm, id)? {
+-            Some(property) => Follow::Run(timing, Some(Scaling { property, native })),
++            Some(property) => {
++                let property = Some(property);
++                Follow::Run(timing, Some(Scaling { property, native }))
++            }
+             None => Follow::Dark(Dark::NoScaler),
+         },
++        Fit::Smaller(native) if shrinks(drm, &native, size) => {
++            let property = None;
++            Follow::Run(native, Some(Scaling { property, native }))
++        }
+         Fit::Smaller(_) => Follow::Dark(Dark::Smaller),
+         Fit::Nothing => Follow::Dark(Dark::NoModes),
+     })
+ }
+ 
++/// Whether an output in its `native` mode, smaller than a picture of `size`,
++/// shows it shrunk: where [`set_shrinking`] asked it of Linux's amdgpu. The
++/// mode must be no larger than the picture in either direction, as Linux
++/// sets a mode only on a framebuffer that covers it
++/// (`drm_crtc_check_viewport`), and the framebuffer is the picture's.
++fn shrinks<D: Drm>(drm: &mut D, native: &ModeInfo, size: (u32, u32)) -> bool {
++    let (width, height) = size_of_mode(native);
++    SHRINKING.load(core::sync::atomic::Ordering::Relaxed)
++        && width <= size.0
++        && height <= size.1
++        && driver_is(drm, b"amdgpu")
++}
++
++/// The plane that shows `framebuffer` on controller `crtc`: the primary
++/// one, just after that controller's mode set. Linux lists primary planes
++/// only to a client that asks for them.
++fn showing<D: Drm>(drm: &mut D, crtc: u32, framebuffer: u32) -> Result<u32, Error> {
++    let mut universal = ClientCap {
++        capability: UNIVERSAL_PLANES,
++        value: 1,
++    };
++    call(drm, SET_CLIENT_CAP, &mut universal)?;
++    // Planes are made with the device and never change.
++    let mut sized = PlaneResources::default();
++    call(drm, GET_PLANES, &mut sized)?;
++    let mut planes = list::<u32>(sized.count)?;
++    let mut described = PlaneResources {
++        planes: planes.as_mut_ptr() as u64,
++        count: planes.len() as u32,
++    };
++    call(drm, GET_PLANES, &mut described)?;
++    planes.truncate(described.count as usize);
++    for id in planes {
++        let mut plane = Plane {
++            id,
++            ..Plane::default()
++        };
++        call(drm, GET_PLANE, &mut plane)?;
++        if (plane.crtc, plane.framebuffer) == (crtc, framebuffer) {
++            return Ok(id);
++        }
++    }
++    Err(Error::NoOutput)
++}
++
+ /// Whether `drm`'s driver is Linux's nouveau, whose checks of a mode
+ /// against its output the boot log names ([`Listing`]).
+ fn nouveau<D: Drm>(drm: &mut D) -> bool {
+@@ -1711,6 +1837,7 @@
+                 };
+                 if let Ok(Some(property)) = scaling_property(&mut drm, *id, false) {
+                     found.modes.push(mode);
++                    let property = Some(property);
+                     made = Some((*id, Scaling { property, native }));
+                     break;
+                 }
+@@ -1959,17 +2086,21 @@
+         let Some(scaling) = self.heads[index].scaling else {
+             return self.set_mode(index);
+         };
++        let Some(property) = scaling.property else {
++            return self.set_mode(index);
++        };
+         let connector = self.heads[index].connector;
+-        set_scaling(&mut self.drm, connector, scaling.property, SCALE_ASPECT)?;
++        set_scaling(&mut self.drm, connector, property, SCALE_ASPECT)?;
+         let set = self.set_mode(index);
+         if set.is_err() {
+-            let _ = set_scaling(&mut self.drm, connector, scaling.property, SCALE_NONE);
++            let _ = set_scaling(&mut self.drm, connector, property, SCALE_NONE);
+         }
+         set
+     }
+ 
+     /// Run head `index`'s controller in its mode on its connector, showing
+-    /// the buffer on screen.
++    /// the buffer on screen, shrunk where it is to be. A refused shrink turns
++    /// the controller off again, as it would show a corner of the picture.
+     fn set_mode(&mut self, index: usize) -> Result<(), Error> {
+         let head = &self.heads[index];
+         let mut connectors = head.connector;
+@@ -1982,9 +2113,48 @@
+             mode: head.mode,
+             ..Crtc::default()
+         };
+-        call(&mut self.drm, SET_CRTC, &mut set)
++        call(&mut self.drm, SET_CRTC, &mut set)?;
++        if let Some(Scaling {
++            property: None,
++            native,
++        }) = head.scaling
++        {
++            let shrunk = self.shrink(index, size_of_mode(&native));
++            if shrunk.is_err() {
++                let _ = self.crtc_off(index);
++            }
++            return shrunk;
++        }
++        Ok(())
+     }
+ 
++    /// Show the whole picture on head `index`, just set to its `native`
++    /// mode, in the middle of it with its shape kept. A mode set has the
++    /// primary plane show the framebuffer's corner unscaled
++    /// (`__drm_atomic_helper_set_config`), so each is followed by this; a
++    /// flip changes only the plane's framebuffer (`page_flip_common`) and
++    /// keeps it. amdgpu's planes shrink XRGB8888 up to four times on DCN 3.5
++    /// (`max_downscale_factor`, dcn35_resource.c) and may leave part of the
++    /// raster uncovered (`amdgpu_dm_plane_helper_check_state`); it is black.
++    fn shrink(&mut self, index: usize, native: (u32, u32)) -> Result<(), Error> {
++        let crtc = self.heads[index].crtc;
++        let framebuffer = self.buffers[0].framebuffer;
++        let (width, height) = letterbox((self.width, self.height), native);
++        let mut set = SetPlane {
++            plane: showing(&mut self.drm, crtc, framebuffer)?,
++            crtc,
++            framebuffer,
++            x: (native.0.saturating_sub(width) / 2) as i32,
++            y: (native.1.saturating_sub(height) / 2) as i32,
++            width,
++            height,
++            source_width: self.width << 16,
++            source_height: self.height << 16,
++            ..SetPlane::default()
++        };
++        call(&mut self.drm, SET_PLANE, &mut set)
++    }
++
+     /// Turn head `index`'s controller off.
+     fn crtc_off(&mut self, index: usize) -> Result<(), Error> {
+         let mut off = Crtc {
+@@ -2190,7 +2360,11 @@
+         if !found.connected {
+             return Ok(Restore::Gone);
+         }
+-        let ran = self.heads[index].mode;
++        // A shrunk picture's mode is not of the display's size.
++        let ran = match self.heads[index].scaling {
++            Some(Scaling { property: None, .. }) => self.heads[0].mode,
++            _ => self.heads[index].mode,
++        };
+         let size = (self.width, self.height);
+         let own = found
+             .modes
+@@ -2212,9 +2386,16 @@
+             // property: a laptop panel's on i915 and xe offers no "None",
+             // which [`follow`] asks for, and would stay dark.
+             None => match (self.heads[index].scaling, fit(&found.modes, size)) {
+-                (Some(Scaling { property, .. }), Fit::Scaled(native)) => {
+-                    Follow::Run(ran, Some(Scaling { property, native }))
+-                }
++                (
++                    Some(Scaling {
++                        property: property @ Some(_),
++                        ..
++                    }),
++                    Fit::Scaled(native),
++                ) => Follow::Run(ran, Some(Scaling { property, native })),
++                // The first output's mode is the guest's and stays of its
++                // size.
++                (_, Fit::Smaller(_)) if index == 0 => Follow::Dark(Dark::Smaller),
+                 _ => follow(&mut self.drm, connector, &found.modes, size, ran)?,
+             },
+         };
+@@ -2233,7 +2414,8 @@
+                 });
+             }
+         };
+-        let was = self.heads[index].scaling;
++        let property = |scaling: Option<Scaling>| scaling.and_then(|scaling| scaling.property);
++        let was = property(self.heads[index].scaling);
+         self.heads[index].mode = mode;
+         self.heads[index].scaling = scaling;
+         // A refused off still leaves the set to try.
+@@ -2247,9 +2429,10 @@
+                 watched.error.get_or_insert(error);
+             }
+         }
+-        // A monitor that has the size now runs it unscaled.
+-        if let (Some(was), None) = (was, scaling)
+-            && let Err(error) = set_scaling(&mut self.drm, connector, was.property, SCALE_NONE)
++        // A monitor that has the size now runs it unscaled, and a smaller
++        // one shrinks it without the connector's scaling.
++        if let (Some(was), None) = (was, property(scaling))
++            && let Err(error) = set_scaling(&mut self.drm, connector, was, SCALE_NONE)
+         {
+             watched.error.get_or_insert(error);
+         }
+@@ -2335,9 +2518,9 @@
+     pub fn release(mut self) -> D {
+         for index in 0..self.heads.len() {
+             let _ = self.crtc_off(index);
+-            if let Some(scaling) = self.heads[index].scaling {
++            if let Some(property) = self.heads[index].scaling.and_then(|s| s.property) {
+                 let connector = self.heads[index].connector;
+-                let _ = set_scaling(&mut self.drm, connector, scaling.property, SCALE_NONE);
++                let _ = set_scaling(&mut self.drm, connector, property, SCALE_NONE);
+             }
+         }
+         release_all(&mut self.drm, &self.buffers);
+@@ -2424,7 +2607,7 @@
+ 
+     /// How many connected outputs the take left dark because their native
+     /// size is smaller than the picture: showing them would need shrinking,
+-    /// which is not asked of a scaler.
++    /// which is asked only of amdgpu, by [`set_shrinking`].
+     pub fn smaller(&self) -> usize {
+         self.smaller
+     }

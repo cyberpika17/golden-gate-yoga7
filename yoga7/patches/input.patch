@@ -1,0 +1,1560 @@
+diff -ruN base/crates/stela-drivers/src/input/hid_i2c/tests/touchscreen.rs input/crates/stela-drivers/src/input/hid_i2c/tests/touchscreen.rs
+--- a/crates/stela-drivers/src/input/hid_i2c/tests/touchscreen.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/input/hid_i2c/tests/touchscreen.rs	2026-12-26 02:37:17
+@@ -0,0 +1,130 @@
++//! A touch screen and pen through the I²C-HID input.
++use super::*;
++use crate::input::{
++    POINTER_MAX,
++    touchscreen::tests::{EMPTY, WACOM, touch},
++};
++
++const MODE_ID: u8 = 0x0e;
++
++fn wacom() -> (Device<Model, Pin, Time>, Rc<RefCell<Hardware>>) {
++    let (d, h) = device(0x056a, 0x53fc);
++    {
++        let mut h = h.borrow_mut();
++        h.report_desc = WACOM.to_vec();
++        h.desc[4..6].copy_from_slice(&(WACOM.len() as u16).to_le_bytes());
++        h.desc[10..12].copy_from_slice(&64_u16.to_le_bytes());
++        h.keyed = true;
++    }
++    (d, h)
++}
++
++fn feed(
++    input: &mut HidInput<Model, Pin, Time>,
++    h: &Rc<RefCell<Hardware>>,
++    bytes: &[u8],
++) -> Vec<Input> {
++    h.borrow_mut().input.push_back(Hardware::frame(bytes));
++    let mut inputs = Vec::new();
++    input.poll(&mut inputs).unwrap();
++    inputs
++}
++
++fn modes(h: &Rc<RefCell<Hardware>>) -> Vec<(u8, Vec<u8>)> {
++    h.borrow().features.clone()
++}
++
++const DOWN: (bool, bool, u16, u16, u16) = (true, true, 1, 0x75e5, 0);
++
++#[test]
++fn a_touch_screen_is_set_to_its_mode_and_presses_the_pointer() {
++    let (mut d, h) = wacom();
++    d.initialize().unwrap();
++    let mut input = HidInput::new(d, String::from("WACF2200")).unwrap();
++    assert_eq!(input.name, "WACF2200 touch screen and pen");
++    assert_eq!(modes(&h), [(MODE_ID, vec![2, 0])]);
++    assert!(input.take_notices().is_empty());
++    // It is no touchpad: the guest's trackpad is not fed from it.
++    assert!(!input.is_precision_touchpad() && !input.set_touch_frames(true));
++    assert_eq!(input.touch_surface(), None);
++    assert_eq!(
++        feed(&mut input, &h, &touch(1, [DOWN, EMPTY])),
++        [
++            Input::Move {
++                x: POINTER_MAX,
++                y: 0
++            },
++            Input::Buttons(1)
++        ]
++    );
++    // The lift is lost: the button is not held for good.
++    let time = h.borrow().time.clone();
++    let mut inputs = Vec::new();
++    input.poll(&mut inputs).unwrap();
++    assert_eq!(inputs, []);
++    time.set(time.get() + 100_000);
++    input.poll(&mut inputs).unwrap();
++    assert_eq!(inputs, [Input::Buttons(0)]);
++}
++
++#[test]
++fn a_pen_out_of_range_moves_nothing() {
++    let (mut d, h) = wacom();
++    d.initialize().unwrap();
++    let mut input = HidInput::new(d, String::from("WACF2200")).unwrap();
++    let length = input
++        .translator
++        .descriptor()
++        .unwrap()
++        .reports
++        .iter()
++        .find(|report| report.kind == crate::usb::hid::ReportType::Input && report.id == 0x14)
++        .unwrap()
++        .wire_bytes();
++    let pen = |switches: u8, x: u16| {
++        let mut r = vec![0x14, switches];
++        r.extend(x.to_le_bytes());
++        r.resize(length, 0);
++        r
++    };
++    assert_eq!(
++        feed(&mut input, &h, &pen(0x21, 0x75e6)),
++        [
++            Input::Move {
++                x: POINTER_MAX,
++                y: 0
++            },
++            Input::Buttons(1)
++        ]
++    );
++    assert_eq!(feed(&mut input, &h, &pen(0, 0)), [Input::Buttons(0)]);
++    assert_eq!(feed(&mut input, &h, &pen(0, 9)), []);
++}
++
++#[test]
++fn a_touch_screen_that_resets_lifts_and_gets_its_mode_again() {
++    let (mut d, h) = wacom();
++    d.initialize().unwrap();
++    let mut input = HidInput::new(d, String::from("WACF2200")).unwrap();
++    feed(&mut input, &h, &touch(1, [DOWN, EMPTY]));
++    h.borrow_mut().device_reset();
++    let mut inputs = Vec::new();
++    input.poll(&mut inputs).unwrap();
++    assert_eq!(inputs, [Input::Buttons(0)]);
++    assert_eq!(modes(&h), [(MODE_ID, vec![2, 0])]);
++    assert_eq!(input.take_notices(), [Notice::ResetDropped]);
++}
++
++#[test]
++fn a_touch_screen_that_refuses_its_mode_is_started_again_and_read() {
++    let (mut d, h) = wacom();
++    d.initialize().unwrap();
++    h.borrow_mut().fail_after_opcode = Some(SET_REPORT);
++    let mut input = HidInput::new(d, String::from("WACF2200")).unwrap();
++    assert_eq!(h.borrow().reset_count, 2);
++    assert!(matches!(
++        input.take_notices()[..],
++        [Notice::TouchModeRefused(_)]
++    ));
++    assert_eq!(feed(&mut input, &h, &touch(1, [DOWN, EMPTY])).len(), 2);
++}
+diff -ruN base/crates/stela-drivers/src/input/hid_i2c/tests.rs input/crates/stela-drivers/src/input/hid_i2c/tests.rs
+--- a/crates/stela-drivers/src/input/hid_i2c/tests.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/input/hid_i2c/tests.rs	2026-12-26 02:37:17
+@@ -9,6 +9,7 @@
+ mod polled;
+ mod reset;
+ mod silence;
++mod touchscreen;
+ 
+ // A complete vendor-page HID collection: ID17, two eight-bit input fields.
+ const REPORT_DESCRIPTOR: [u8; 23] = [
+diff -ruN base/crates/stela-drivers/src/input/hid_i2c.rs input/crates/stela-drivers/src/input/hid_i2c.rs
+--- a/crates/stela-drivers/src/input/hid_i2c.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/input/hid_i2c.rs	2026-12-26 02:37:17
+@@ -14,7 +14,7 @@
+ //! with the same delay standing in for the reset interrupt.
+ //! Raw HID reports and the exact report descriptor pass to a shared HID consumer;
+ //! no keyboard, touchpad or touchscreen descriptor is substituted here.
+-use super::{Input, ptp};
++use super::{Input, ptp, touchscreen};
+ use crate::bus::i2c::{self, Address, Bus, Operation, Timer};
+ use crate::bus::pci::power::{self, Timer as Minimum};
+ use crate::usb::hid::{ParseError, Translated, Translator};
+@@ -944,6 +944,9 @@
+     /// The touchpad reset itself and lost touchpad mode; it was started
+     /// again and switched back, the `count`th time in the restore window.
+     ModeRestored { count: u32 },
++    /// A touch screen did not take its Input Mode: it was started again and
++    /// is read in the mode its firmware starts in.
++    TouchModeRefused(Error),
+     /// The device did not answer an input read; it is read again.
+     Unanswered,
+     /// It answers again after this.
+@@ -965,6 +968,11 @@
+                 "the touchpad reset itself and lost touchpad mode: started again and switched \
+                  back (restore {count})"
+             ),
++            Self::TouchModeRefused(error) => write!(
++                f,
++                "touch screen mode not set ({error}): started again and read in its firmware's \
++                 mode"
++            ),
+             Self::Unanswered => f.write_str(
+                 "a read was not answered (address NACK): the device is kept and read again, as \
+                  Linux i2c_hid_get_input does",
+@@ -992,6 +1000,8 @@
+     translator: Translator,
+     /// A precision touchpad switched to report its fingers.
+     ptp: Option<ptp::Ptp>,
++    /// A touch screen or pen read as the pointer.
++    screen: Option<touchscreen::Touchscreen>,
+     pub name: String,
+     notices: Vec<Notice>,
+     reset_dropped: bool,
+@@ -1029,14 +1039,24 @@
+                     },
+                     None => None,
+                 };
++                let screen = translator
++                    .descriptor()
++                    .filter(|_| ptp.is_none())
++                    .and_then(touchscreen::Profile::select)
++                    .map(touchscreen::Touchscreen::new);
+                 let mut name = name;
+                 if ptp.is_some() {
+                     name.push_str(" precision touchpad");
++                } else if let Some(screen) = &screen {
++                    name.push(' ');
++                    name.push_str(screen.profile().kind());
++                    Self::touch_mode(&mut device, screen.profile(), &mut notices);
+                 }
+                 Ok(Self {
+                     device,
+                     translator,
+                     ptp,
++                    screen,
+                     name,
+                     notices,
+                     reset_dropped: false,
+@@ -1049,6 +1069,33 @@
+         }
+     }
+ 
++    /// Set a touch screen's Input Mode, as Linux `wacom_hid_set_device_mode`
++    /// and `mt_set_modes` set it. One that refuses is started again and read
++    /// in the mode its firmware starts in.
++    fn touch_mode(
++        device: &mut Device<B, I, T>,
++        profile: &touchscreen::Profile,
++        notices: &mut Vec<Notice>,
++    ) {
++        let Some((id, payload)) = profile.mode_report() else {
++            return;
++        };
++        if let Err(error) = device.set_report(ReportType::Feature, id, payload) {
++            notices.push(Notice::TouchModeRefused(error));
++            // A device that does not start again stays failed, with its own
++            // error, and is removed at its next poll.
++            let _ = device.reinitialize();
++        }
++    }
++
++    /// Lift what a touch screen holds and set its mode again after a reset.
++    fn restart_screen(&mut self, inputs: &mut Vec<Input>) {
++        if let Some(screen) = &mut self.screen {
++            screen.release(inputs);
++            Self::touch_mode(&mut self.device, screen.profile(), &mut self.notices);
++        }
++    }
++
+     /// Set touchpad mode, then watch for the reset the switch can cause, as
+     /// `i2c_hid_hwreset` waits for a reset response. A pad that reset and
+     /// no longer reads back touchpad mode is started again and switched once
+@@ -1098,6 +1145,7 @@
+     /// [`MAX_RESTORES`] in [`RESTORE_WINDOW_US`], else read as a mouse;
+     /// any other device is left in its power-on state, as Linux leaves it.
+     fn reset(&mut self, inputs: &mut Vec<Input>) {
++        self.restart_screen(inputs);
+         if self.lost_mode() {
+             self.restore(inputs);
+         } else if !core::mem::replace(&mut self.reset_dropped, true) {
+@@ -1165,8 +1213,11 @@
+         if self.silences <= NAMED_SILENCES {
+             self.notices.push(Notice::Answered(silence));
+         }
+-        if silence.us >= MODE_CHECK_US && self.lost_mode() {
+-            self.restore(inputs);
++        if silence.us >= MODE_CHECK_US {
++            self.restart_screen(inputs);
++            if self.lost_mode() {
++                self.restore(inputs);
++            }
+         }
+     }
+ 
+@@ -1217,7 +1268,12 @@
+                 self.restarted()?;
+             }
+             match polled {
+-                None => break,
++                None => {
++                    if let Some(screen) = &mut self.screen {
++                        screen.idle(self.device.now_us(), inputs);
++                    }
++                    break;
++                }
+                 Some(InputReport::Unanswered { first }) => {
+                     if first {
+                         self.went_silent();
+@@ -1228,11 +1284,28 @@
+                     InputReport::Data(report) | InputReport::CorrectedLength { data: report, .. },
+                 ) => {
+                     let at = events.len();
++                    let read = inputs.len();
+                     let translated = self.translator.translate(&report, &mut events, inputs);
+                     if let (Some(ptp), Translated::Data(frame), Some(descriptor)) =
+                         (&mut self.ptp, &translated, self.translator.descriptor())
+                     {
+                         ptp.report(
++                            descriptor,
++                            frame,
++                            &events[at..],
++                            self.device.now_us(),
++                            inputs,
++                        );
++                    }
++                    if let (Some(screen), Translated::Data(frame), Some(descriptor)) =
++                        (&mut self.screen, &translated, self.translator.descriptor())
++                    {
++                        // The shared translator reads a pen as a bare
++                        // position, in range or not.
++                        if screen.reads_pen(frame.id) {
++                            inputs.truncate(read);
++                        }
++                        screen.report(
+                             descriptor,
+                             frame,
+                             &events[at..],
+diff -ruN base/crates/stela-drivers/src/input/touchscreen/tests.rs input/crates/stela-drivers/src/input/touchscreen/tests.rs
+--- a/crates/stela-drivers/src/input/touchscreen/tests.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/input/touchscreen/tests.rs	2026-12-26 03:03:47
+@@ -0,0 +1,292 @@
++use super::*;
++use crate::usb::hid::{Translated, Translator};
++use alloc::vec;
++
++/// The Wacom 056a:53fc report descriptor of a Lenovo Yoga 7 14AKP10, as the
++/// device gives it: a touch screen in report 1Ch, two fingers a report, a
++/// pen in report 14h and in the vendor's own form in 0Bh, a mouse in report 1 and Input Mode in feature
++/// report 0Eh.
++#[rustfmt::skip]
++pub(crate) const WACOM: [u8; 909] = [
++    0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x1c, 0x95, 0x01, 0x75, 0x08, 0x26, 0xff, 0x00,
++    0x15, 0x00, 0x81, 0x03, 0x09, 0x54, 0x81, 0x02, 0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, 0x09,
++    0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x81, 0x03, 0x09, 0x47,
++    0x81, 0x02, 0x95, 0x05, 0x81, 0x03, 0x09, 0x51, 0x26, 0xff, 0x00, 0x75, 0x10, 0x95, 0x01,
++    0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x27, 0xe5, 0x75, 0x00, 0x00, 0x35, 0x00, 0x47, 0xe5,
++    0x75, 0x00, 0x00, 0x65, 0x11, 0x55, 0x0d, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0x09, 0x31,
++    0x27, 0xaf, 0x49, 0x00, 0x00, 0x47, 0xaf, 0x49, 0x00, 0x00, 0x81, 0x02, 0xc0, 0x05, 0x0d,
++    0x09, 0x22, 0xa1, 0x02, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81,
++    0x02, 0x81, 0x03, 0x09, 0x47, 0x81, 0x02, 0x95, 0x05, 0x81, 0x03, 0x09, 0x51, 0x26, 0xff,
++    0x00, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x27, 0xe5, 0x75, 0x00,
++    0x00, 0x35, 0x00, 0x47, 0xe5, 0x75, 0x00, 0x00, 0x65, 0x11, 0x55, 0x0d, 0x75, 0x10, 0x95,
++    0x01, 0x81, 0x02, 0x09, 0x31, 0x27, 0xaf, 0x49, 0x00, 0x00, 0x47, 0xaf, 0x49, 0x00, 0x00,
++    0x81, 0x02, 0xc0, 0x05, 0x0d, 0x27, 0xff, 0xff, 0x00, 0x00, 0x75, 0x10, 0x95, 0x01, 0x09,
++    0x56, 0x81, 0x02, 0x85, 0x0c, 0x09, 0x55, 0x75, 0x08, 0x95, 0x01, 0x26, 0xff, 0x00, 0xb1,
++    0x02, 0x85, 0x0a, 0x06, 0x00, 0xff, 0x09, 0xc5, 0x96, 0x00, 0x01, 0xb1, 0x02, 0xc0, 0x06,
++    0x11, 0xff, 0x09, 0x11, 0xa1, 0x01, 0x85, 0x13, 0xa1, 0x02, 0x09, 0x00, 0x75, 0x08, 0x15,
++    0x00, 0x26, 0xff, 0x00, 0x95, 0x12, 0x81, 0x02, 0xc0, 0x85, 0x02, 0x09, 0x00, 0x95, 0x01,
++    0xb1, 0x02, 0x85, 0x03, 0x09, 0x00, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x04, 0x09, 0x00, 0x95,
++    0x0f, 0xb1, 0x02, 0x85, 0x07, 0x09, 0x00, 0x96, 0x00, 0x01, 0xb1, 0x02, 0x85, 0x08, 0x09,
++    0x00, 0x96, 0x87, 0x00, 0xb1, 0x02, 0x85, 0x09, 0x09, 0x00, 0x96, 0x3f, 0x00, 0xb1, 0x02,
++    0x85, 0x0d, 0x09, 0x00, 0x95, 0x07, 0xb1, 0x02, 0x85, 0xff, 0x09, 0x00, 0x95, 0x01, 0x81,
++    0x03, 0xc0, 0x05, 0x0d, 0x09, 0x0e, 0xa1, 0x01, 0x85, 0x0e, 0x09, 0x23, 0xa1, 0x02, 0x09,
++    0x52, 0x09, 0x53, 0x15, 0x00, 0x25, 0x0a, 0x75, 0x08, 0x95, 0x02, 0xb1, 0x02, 0xc0, 0xc0,
++    0x06, 0x14, 0xff, 0x09, 0x0e, 0xa1, 0x01, 0x85, 0x12, 0x09, 0x00, 0x75, 0x08, 0x15, 0x00,
++    0x26, 0xff, 0x00, 0x95, 0x3f, 0xb1, 0x02, 0xc0, 0x05, 0x0d, 0x09, 0x02, 0xa1, 0x01, 0x85,
++    0x14, 0xa4, 0x09, 0x20, 0xa1, 0x00, 0x09, 0x42, 0x09, 0x44, 0x09, 0x45, 0x09, 0x3c, 0x09,
++    0x5a, 0x09, 0x32, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x06, 0x81, 0x02, 0x95, 0x02,
++    0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x27, 0xe6, 0x75, 0x00, 0x00, 0x47, 0xe6, 0x75, 0x00,
++    0x00, 0x65, 0x11, 0x55, 0x0d, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0x09, 0x31, 0x27, 0xb0,
++    0x49, 0x00, 0x00, 0x47, 0xb0, 0x49, 0x00, 0x00, 0x81, 0x02, 0x45, 0x00, 0x65, 0x00, 0x55,
++    0x00, 0x05, 0x0d, 0x09, 0x30, 0x26, 0xff, 0x0f, 0x75, 0x10, 0x81, 0x02, 0x06, 0x00, 0xff,
++    0x09, 0x5b, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x81, 0x02, 0x05, 0x0d, 0x09,
++    0x5b, 0x17, 0x00, 0x00, 0x00, 0x80, 0x27, 0xff, 0xff, 0xff, 0x7f, 0x75, 0x20, 0x81, 0x02,
++    0x06, 0x00, 0xff, 0x09, 0x00, 0x75, 0x08, 0x26, 0xff, 0x00, 0x15, 0x00, 0x81, 0x02, 0x05,
++    0x0d, 0x09, 0x3b, 0x81, 0x02, 0x65, 0x14, 0x55, 0x0e, 0x16, 0xd8, 0xdc, 0x26, 0x28, 0x23,
++    0x36, 0xd8, 0xdc, 0x46, 0x28, 0x23, 0x75, 0x10, 0x09, 0x3d, 0x81, 0x02, 0x09, 0x3e, 0x81,
++    0x02, 0x15, 0x00, 0x27, 0xff, 0xff, 0x00, 0x00, 0x35, 0x00, 0x47, 0xff, 0xff, 0x00, 0x00,
++    0x66, 0x01, 0x10, 0x55, 0x0c, 0x75, 0x10, 0x09, 0x56, 0x81, 0x02, 0xc0, 0xb4, 0x85, 0x1b,
++    0x06, 0x00, 0xff, 0x09, 0xc5, 0x96, 0x00, 0x01, 0xb1, 0x02, 0xc0, 0x06, 0x11, 0xff, 0x09,
++    0x02, 0xa1, 0x01, 0x85, 0x0b, 0xa4, 0x09, 0x20, 0xa1, 0x00, 0x09, 0x42, 0x09, 0x44, 0x09,
++    0x45, 0x09, 0x3c, 0x09, 0x5a, 0x09, 0x32, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x06,
++    0x81, 0x02, 0x95, 0x02, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x27, 0xe6, 0x75, 0x00, 0x00,
++    0x47, 0xe6, 0x75, 0x00, 0x00, 0x65, 0x11, 0x55, 0x0d, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
++    0x09, 0x31, 0x27, 0xb0, 0x49, 0x00, 0x00, 0x47, 0xb0, 0x49, 0x00, 0x00, 0x81, 0x02, 0x45,
++    0x00, 0x65, 0x00, 0x55, 0x00, 0x05, 0x0d, 0x09, 0x30, 0x26, 0xff, 0x0f, 0x75, 0x10, 0x81,
++    0x02, 0x06, 0x00, 0xff, 0x09, 0x5b, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x81,
++    0x02, 0x05, 0x0d, 0x09, 0x5b, 0x17, 0x00, 0x00, 0x00, 0x80, 0x27, 0xff, 0xff, 0xff, 0x7f,
++    0x75, 0x20, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x00, 0x75, 0x08, 0x26, 0xff, 0x00, 0x15,
++    0x00, 0x81, 0x02, 0x05, 0x0d, 0x09, 0x3b, 0x81, 0x02, 0x65, 0x14, 0x55, 0x0e, 0x16, 0xd8,
++    0xdc, 0x26, 0x28, 0x23, 0x36, 0xd8, 0xdc, 0x46, 0x28, 0x23, 0x75, 0x10, 0x09, 0x3d, 0x81,
++    0x02, 0x09, 0x3e, 0x81, 0x02, 0x15, 0x00, 0x27, 0xff, 0xff, 0x00, 0x00, 0x35, 0x00, 0x47,
++    0xff, 0xff, 0x00, 0x00, 0x66, 0x01, 0x10, 0x55, 0x0c, 0x75, 0x10, 0x09, 0x56, 0x81, 0x02,
++    0xc0, 0xb4, 0x06, 0x00, 0xff, 0x75, 0x08, 0x15, 0x00, 0x26, 0xff, 0x00, 0x85, 0x10, 0x09,
++    0x00, 0x95, 0x14, 0x81, 0x02, 0x85, 0x1f, 0x09, 0x00, 0x95, 0x15, 0x81, 0x02, 0x85, 0x0f,
++    0x09, 0x00, 0x95, 0x07, 0xb1, 0x02, 0x85, 0x11, 0x09, 0x00, 0x95, 0x09, 0xb1, 0x02, 0x85,
++    0x05, 0x09, 0x00, 0x95, 0x08, 0xb1, 0x02, 0x85, 0x10, 0x09, 0x00, 0x96, 0x3f, 0x00, 0xb1,
++    0x02, 0x85, 0x0b, 0x09, 0x00, 0x96, 0x3f, 0x00, 0xb1, 0x02, 0xc0, 0x05, 0x01, 0x09, 0x02,
++    0xa1, 0x01, 0x05, 0x01, 0x09, 0x02, 0xa1, 0x02, 0x85, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05,
++    0x09, 0x19, 0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01, 0x95, 0x02, 0x75, 0x01, 0x81, 0x02,
++    0x95, 0x01, 0x75, 0x06, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x26, 0xff, 0x7f,
++    0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0, 0xc0, 0xc0,
++];
++const X_MAX: u16 = 0x75e5;
++const Y_MAX: u16 = 0x49af;
++
++/// One finger slot: (tip, confidence, id, x, y).
++pub(crate) type Slot = (bool, bool, u16, u16, u16);
++pub(crate) const EMPTY: Slot = (false, false, 0, 0, 0);
++
++pub(crate) fn touch(count: u8, slots: [Slot; 2]) -> Vec<u8> {
++    let mut r = vec![0x1c, 0, count];
++    for (tip, confidence, id, x, y) in slots {
++        r.push(u8::from(tip) | u8::from(confidence) << 2);
++        for value in [id, x, y] {
++            r.extend(value.to_le_bytes());
++        }
++    }
++    r.extend([0, 0]);
++    r
++}
++
++const TIP_BIT: u8 = 1;
++const BARREL_BIT: u8 = 2;
++const ERASER_BIT: u8 = 4;
++const RANGE_BIT: u8 = 0x20;
++
++/// The pen's report with its switches, at (x, y).
++fn pen(switches: u8, x: u16, y: u16) -> Vec<u8> {
++    let translator = Translator::describe(&WACOM).unwrap();
++    let layout = translator
++        .descriptor()
++        .unwrap()
++        .reports
++        .iter()
++        .find(|report| report.kind == ReportType::Input && report.id == 0x14)
++        .unwrap();
++    let mut r = vec![0x14, switches];
++    r.extend(x.to_le_bytes());
++    r.extend(y.to_le_bytes());
++    r.resize(layout.wire_bytes(), 0);
++    r
++}
++
++struct Screen {
++    translator: Translator,
++    screen: Touchscreen,
++}
++
++impl Screen {
++    fn new() -> Self {
++        let translator = Translator::describe(&WACOM).unwrap();
++        let profile = Profile::select(translator.descriptor().unwrap()).unwrap();
++        Self {
++            translator,
++            screen: Touchscreen::new(profile),
++        }
++    }
++
++    fn feed(&mut self, bytes: &[u8], now_us: u64) -> Vec<Input> {
++        let (mut events, mut inputs) = (Vec::new(), Vec::new());
++        let Translated::Data(frame) =
++            self.translator
++                .translate(bytes, &mut events, &mut Vec::new())
++        else {
++            panic!("report rejected");
++        };
++        self.screen.report(
++            self.translator.descriptor().unwrap(),
++            &frame,
++            &events,
++            now_us,
++            &mut inputs,
++        );
++        inputs
++    }
++}
++
++fn moved(x: u16, y: u16) -> Input {
++    Input::Move { x, y }
++}
++
++#[test]
++fn the_laptops_own_descriptor_is_a_touch_screen_and_a_pen() {
++    let translator = Translator::describe(&WACOM).unwrap();
++    let profile = Profile::select(translator.descriptor().unwrap()).unwrap();
++    assert_eq!(profile.kind(), "touch screen and pen");
++    assert_eq!(
++        profile.mode_report(),
++        Some((0x0e, &[2, 0][..])),
++        "Input Mode 2, as wacom_hid_set_device_mode writes it"
++    );
++    let screen = Touchscreen::new(profile);
++    assert!(screen.reads_pen(0x14));
++    // The vendor page's twin (FF11h) states no standard usage to read.
++    assert!(!screen.reads_pen(0x0b));
++    assert!(!screen.reads_pen(0x1c) && !screen.reads_pen(1));
++}
++
++#[test]
++fn touchpads_mice_and_tablets_with_buttons_are_left_alone() {
++    let pad = Translator::describe(&crate::input::ptp::tests::descriptor()).unwrap();
++    assert_eq!(Profile::select(pad.descriptor().unwrap()), None);
++    // A pen application with a mouse button beside its tip.
++    let tablet = [
++        0x05, 0x0d, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x20, 0xa1, 0x00, 0x15, 0x00, 0x25, 0x01, 0x75,
++        0x01, 0x95, 0x02, 0x09, 0x42, 0x09, 0x32, 0x81, 0x02, // tip, in range
++        0x05, 0x09, 0x09, 0x01, 0x95, 0x01, 0x81, 0x02, 0x95, 0x05, 0x81, 0x03, // button 1
++        0x05, 0x01, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31, 0x81, 0x02,
++        0xc0, 0xc0,
++    ];
++    let tablet = Translator::describe(&tablet).unwrap();
++    assert_eq!(Profile::select(tablet.descriptor().unwrap()), None);
++}
++
++#[test]
++fn a_finger_presses_where_it_lands_drags_and_lifts() {
++    let mut s = Screen::new();
++    assert_eq!(
++        s.feed(&touch(1, [(true, true, 7, 0, 0), EMPTY]), 0),
++        [moved(0, 0), Input::Buttons(1)]
++    );
++    assert_eq!(
++        s.feed(&touch(1, [(true, true, 7, X_MAX, Y_MAX), EMPTY]), 8_000),
++        [moved(POINTER_MAX, POINTER_MAX)]
++    );
++    // Held still: nothing new.
++    assert_eq!(
++        s.feed(&touch(1, [(true, true, 7, X_MAX, Y_MAX), EMPTY]), 16_000),
++        []
++    );
++    assert_eq!(
++        s.feed(&touch(1, [(false, true, 7, X_MAX, Y_MAX), EMPTY]), 24_000),
++        [Input::Buttons(0)]
++    );
++    // A tap in the same place says where it is again.
++    assert_eq!(
++        s.feed(&touch(1, [(true, true, 8, X_MAX, Y_MAX), EMPTY]), 90_000),
++        [moved(POINTER_MAX, POINTER_MAX), Input::Buttons(1)]
++    );
++}
++
++#[test]
++fn a_frame_of_three_fingers_spans_two_reports() {
++    let mut s = Screen::new();
++    let one = (true, true, 1, 0, 0);
++    s.feed(&touch(1, [one, EMPTY]), 0);
++    let (two, three) = ((true, true, 2, 9, 9), (true, true, 3, 9, 9));
++    // The followed finger comes last: no lift before the frame is whole.
++    assert_eq!(s.feed(&touch(3, [two, three]), 8_000), []);
++    assert_eq!(
++        s.feed(
++            &touch(0, [(true, true, 1, X_MAX, 0), (true, true, 4, 5, 5)]),
++            8_100
++        ),
++        [moved(POINTER_MAX, 0)],
++        "and the slot past the count is not read"
++    );
++    // It lifts while the others stay: no jump to them, no second press.
++    assert_eq!(s.feed(&touch(2, [two, three]), 16_000), [Input::Buttons(0)]);
++    assert_eq!(s.feed(&touch(2, [two, three]), 24_000), []);
++    let up = |id| (false, true, id, 9, 9);
++    assert_eq!(s.feed(&touch(2, [up(2), up(3)]), 32_000), []);
++    assert_eq!(
++        s.feed(&touch(1, [one, EMPTY]), 40_000),
++        [moved(0, 0), Input::Buttons(1)]
++    );
++}
++
++#[test]
++fn a_palm_does_not_press_and_a_lost_lift_ends() {
++    let mut s = Screen::new();
++    assert_eq!(
++        s.feed(&touch(1, [(true, false, 1, 50, 50), EMPTY]), 0),
++        [],
++        "no confidence"
++    );
++    s.feed(&touch(1, [(true, true, 2, 0, 0), EMPTY]), 10_000);
++    let mut inputs = Vec::new();
++    s.screen.idle(109_999, &mut inputs);
++    assert_eq!(inputs, []);
++    s.screen.idle(110_000, &mut inputs);
++    assert_eq!(inputs, [Input::Buttons(0)]);
++    s.screen.idle(500_000, &mut inputs);
++    assert_eq!(inputs.len(), 1, "once");
++}
++
++#[test]
++fn a_pen_hovers_writes_and_clicks_with_its_barrel_and_its_leaving_has_no_place() {
++    let mut s = Screen::new();
++    assert_eq!(s.feed(&pen(RANGE_BIT, 0, 0), 0), [moved(0, 0)]);
++    assert_eq!(
++        s.feed(&pen(RANGE_BIT | TIP_BIT, 0x75e6, 0x49b0), 1),
++        [moved(POINTER_MAX, POINTER_MAX), Input::Buttons(1)]
++    );
++    assert_eq!(
++        s.feed(&pen(RANGE_BIT | BARREL_BIT, 0x75e6, 0x49b0), 2),
++        [Input::Buttons(2)]
++    );
++    assert_eq!(
++        s.feed(&pen(RANGE_BIT | ERASER_BIT, 0x75e6, 0x49b0), 3),
++        [Input::Buttons(1)]
++    );
++    assert_eq!(s.feed(&pen(0, 0, 0), 4), [Input::Buttons(0)]);
++    assert_eq!(s.feed(&pen(0, 0, 0), 5), []);
++}
++
++#[test]
++fn a_pen_in_range_takes_over_from_the_hand() {
++    let mut s = Screen::new();
++    let hand = touch(1, [(true, true, 1, 0, 0), EMPTY]);
++    s.feed(&hand, 0);
++    assert_eq!(
++        s.feed(&pen(RANGE_BIT, 0x75e6, 0), 1),
++        [Input::Buttons(0), moved(POINTER_MAX, 0)]
++    );
++    assert_eq!(s.feed(&hand, 2), []);
++    s.feed(&pen(0, 0, 0), 3);
++    // The resting hand does not press once the pen leaves; a new touch does.
++    assert_eq!(s.feed(&hand, 4), []);
++    assert_eq!(s.feed(&touch(1, [(false, true, 1, 0, 0), EMPTY]), 5), []);
++    assert_eq!(s.feed(&hand, 6), [moved(0, 0), Input::Buttons(1)]);
++}
+diff -ruN base/crates/stela-drivers/src/input/touchscreen.rs input/crates/stela-drivers/src/input/touchscreen.rs
+--- a/crates/stela-drivers/src/input/touchscreen.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/input/touchscreen.rs	2026-12-26 03:23:47
+@@ -0,0 +1,502 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Linux hid-multitouch.c reference: Copyright (c) 2010-2012 Stephane
++// Chatty, Benjamin Tissoires and Ecole Nationale de l'Aviation Civile.
++// Linux wacom_wac.c and wacom_sys.c, hid-input.c: see NOTICE.
++//! Touch screens and pens behind HID as the guest's absolute pointer: a
++//! touch screen application (Digitizers 04h) that lists its fingers'
++//! contacts, and a pen application (02h) with a tip switch. The guest has no
++//! touch screen of its own, so the first finger to land is the pointer with
++//! its left button held until it lifts, and the pen's tip and barrel
++//! switches are the pointer's buttons.
++//!
++//! A touch frame is one report, or a first report whose contact count says
++//! how many contacts follow and continuation reports with a count of 0, as
++//! `wacom_wac_finger_pre_report` and `mt_touch_report` assemble them. A
++//! contact is down while its tip switch and its confidence, if stated, are
++//! set (`wacom_wac_finger_slot`). A pen in range has priority over fingers
++//! (`report_touch_events`).
++use super::{Input, POINTER_MAX};
++use crate::usb::hid::{
++    Descriptor, Frame, ReportType,
++    descriptor::{ReportField, Value},
++    events::{Contact, Event},
++};
++use alloc::vec::Vec;
++
++const PEN: u32 = 0x000d_0002;
++const TOUCH_SCREEN: u32 = 0x000d_0004;
++const CONFIGURATION: u32 = 0x000d_000e;
++const FINGER: u32 = 0x000d_0022;
++const IN_RANGE: u32 = 0x000d_0032;
++const TIP: u32 = 0x000d_0042;
++const BARREL: u32 = 0x000d_0044;
++const ERASER: u32 = 0x000d_0045;
++const CONTACT_ID: u32 = 0x000d_0051;
++const INPUT_MODE: u32 = 0x000d_0052;
++const CONTACT_COUNT: u32 = 0x000d_0054;
++const SECONDARY_BARREL: u32 = 0x000d_005a;
++const X: u32 = 0x0001_0030;
++const Y: u32 = 0x0001_0031;
++const BUTTON_PAGE: u32 = 0x0009;
++/// hid-multitouch's `MT_INPUTMODE_TOUCHSCREEN`, and what
++/// `wacom_hid_set_device_mode` writes.
++const MODE_TOUCHSCREEN: i64 = 2;
++/// Contacts one frame holds at most, as hid-multitouch's slot limit.
++const MAX_CONTACTS: usize = 250;
++/// A finger or pen that stops reporting is lifted after this:
++/// hid-multitouch's sticky-finger timer and wacom's idle-proximity timer.
++const IDLE_US: u64 = 100_000;
++
++/// The application collection `collection` belongs to.
++fn application(descriptor: &Descriptor, mut collection: Option<usize>) -> Option<usize> {
++    while let Some(index) = collection {
++        let c = descriptor.collections.get(index)?;
++        if c.kind == 1 {
++            return Some(index);
++        }
++        collection = c.parent;
++    }
++    None
++}
++
++/// Whether `collection` lies in a collection of `usage`.
++fn within(descriptor: &Descriptor, mut collection: Option<usize>, usage: u32) -> bool {
++    while let Some(c) = collection.and_then(|index| descriptor.collections.get(index)) {
++        if c.usage == usage {
++            return true;
++        }
++        collection = c.parent;
++    }
++    false
++}
++
++/// One axis's logical range.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Axis {
++    minimum: i64,
++    span: i64,
++}
++
++impl Axis {
++    fn of(field: &ReportField) -> Option<Self> {
++        let span = field.maximum.checked_sub(field.minimum)?;
++        (span > 0 && field.flags & RELATIVE == 0).then_some(Self {
++            minimum: field.minimum,
++            span,
++        })
++    }
++
++    /// `value` on the pointer's range, held to the screen as hid-input
++    /// holds it to its logical range.
++    fn scale(self, value: i64) -> u16 {
++        let offset = value.saturating_sub(self.minimum).clamp(0, self.span);
++        (i128::from(offset) * i128::from(POINTER_MAX) / i128::from(self.span)) as u16
++    }
++}
++
++/// An Input item's Relative flag.
++const RELATIVE: u32 = 4;
++
++/// An absolute X and Y.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Surface {
++    x: Axis,
++    y: Axis,
++}
++
++/// The feature report that selects touch screen mode.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Mode {
++    id: u8,
++    payload: Vec<u8>,
++}
++
++/// What a descriptor describes of a touch screen and a pen.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Profile {
++    /// The touch screen's application collection and its surface.
++    touch: Option<(usize, Surface)>,
++    /// The pen's application collection, its input reports and its surface.
++    pen: Option<(usize, Vec<u8>, Surface)>,
++    mode: Option<Mode>,
++}
++
++impl Profile {
++    /// The touch screen and pen the descriptor describes, if it has either:
++    /// a touch screen whose fingers state a contact ID, a tip switch, X and
++    /// Y in a report that counts them, or a pen with a tip switch, an in
++    /// range bit, X and Y and no mouse buttons.
++    pub fn select(descriptor: &Descriptor) -> Option<Self> {
++        let touch = Self::touch(descriptor);
++        let pen = Self::pen(descriptor);
++        if touch.is_none() && pen.is_none() {
++            return None;
++        }
++        Some(Self {
++            mode: touch.and_then(|_| Self::mode(descriptor)),
++            touch,
++            pen,
++        })
++    }
++
++    /// Each input report of each application of `usage`, with the fields
++    /// that belong to it.
++    fn applications(
++        descriptor: &Descriptor,
++        usage: u32,
++    ) -> impl Iterator<Item = (usize, u8, Vec<&ReportField>)> {
++        descriptor
++            .collections
++            .iter()
++            .enumerate()
++            .filter(move |(_, c)| c.kind == 1 && c.usage == usage)
++            .flat_map(move |(app, _)| {
++                descriptor
++                    .reports
++                    .iter()
++                    .filter(|report| report.kind == ReportType::Input)
++                    .filter_map(move |report| {
++                        let fields: Vec<_> = report
++                            .fields
++                            .iter()
++                            .filter(|f| application(descriptor, f.collection) == Some(app))
++                            .collect();
++                        (!fields.is_empty()).then_some((app, report.id, fields))
++                    })
++            })
++    }
++
++    fn surface(fields: &[&ReportField]) -> Option<Surface> {
++        let field = |usage| fields.iter().find(|f| f.usages.contains(&usage));
++        Some(Surface {
++            x: Axis::of(field(X)?)?,
++            y: Axis::of(field(Y)?)?,
++        })
++    }
++
++    fn touch(descriptor: &Descriptor) -> Option<(usize, Surface)> {
++        Self::applications(descriptor, TOUCH_SCREEN).find_map(|(app, _, fields)| {
++            let counted = fields.iter().any(|f| f.usages.contains(&CONTACT_COUNT));
++            let fingers: Vec<_> = fields
++                .into_iter()
++                .filter(|f| within(descriptor, f.collection, FINGER))
++                .collect();
++            let states = |usage| fingers.iter().any(|f| f.usages.contains(&usage));
++            (counted && states(TIP) && states(CONTACT_ID))
++                .then(|| Self::surface(&fingers))
++                .flatten()
++                .map(|surface| (app, surface))
++        })
++    }
++
++    fn pen(descriptor: &Descriptor) -> Option<(usize, Vec<u8>, Surface)> {
++        let mut pen: Option<(usize, Vec<u8>, Surface)> = None;
++        for (app, id, fields) in Self::applications(descriptor, PEN) {
++            // Graphics tablets that state mouse buttons keep the shared
++            // translator's reading of them.
++            if fields
++                .iter()
++                .any(|f| f.usages.iter().any(|usage| usage >> 16 == BUTTON_PAGE))
++            {
++                return None;
++            }
++            let states = |usage| fields.iter().any(|f| f.usages.contains(&usage));
++            if !states(TIP) || !states(IN_RANGE) {
++                continue;
++            }
++            let Some(surface) = Self::surface(&fields) else {
++                continue;
++            };
++            match &mut pen {
++                None => pen = Some((app, alloc::vec![id], surface)),
++                Some((of, ids, known)) if *of == app && *known == surface => ids.push(id),
++                Some(_) => {}
++            }
++        }
++        pen
++    }
++
++    /// The report that holds Input Mode, as `mt_set_modes` and
++    /// `wacom_hid_set_device_mode` set it: every other bit is 0.
++    fn mode(descriptor: &Descriptor) -> Option<Mode> {
++        let features = descriptor
++            .reports
++            .iter()
++            .filter(|report| report.kind == ReportType::Feature);
++        for report in features {
++            for field in &report.fields {
++                let configures = application(descriptor, field.collection).is_some_and(|app| {
++                    matches!(
++                        descriptor.collections[app].usage,
++                        CONFIGURATION | TOUCH_SCREEN
++                    )
++                });
++                let Some(element) = field
++                    .usages
++                    .iter()
++                    .take(field.count)
++                    .position(|usage| *usage == INPUT_MODE)
++                else {
++                    continue;
++                };
++                if !configures || !(field.minimum..=field.maximum).contains(&MODE_TOUCHSCREEN) {
++                    continue;
++                }
++                let mut payload = alloc::vec![0; report.bits.div_ceil(8)];
++                let offset = field.offset + element * field.size;
++                for bit in (0..field.size.min(8)).filter(|bit| MODE_TOUCHSCREEN >> bit & 1 != 0) {
++                    payload[(offset + bit) / 8] |= 1 << ((offset + bit) % 8);
++                }
++                return Some(Mode {
++                    id: report.id,
++                    payload,
++                });
++            }
++        }
++        None
++    }
++
++    /// The feature report that selects touch screen mode, if the device has
++    /// one: its ID and its bytes after the ID.
++    pub fn mode_report(&self) -> Option<(u8, &[u8])> {
++        self.mode
++            .as_ref()
++            .map(|mode| (mode.id, mode.payload.as_slice()))
++    }
++
++    /// What the device is, for its name.
++    pub fn kind(&self) -> &'static str {
++        match (&self.touch, &self.pen) {
++            (Some(_), Some(_)) => "touch screen and pen",
++            (Some(_), None) => "touch screen",
++            _ => "pen",
++        }
++    }
++}
++
++/// A finger that is down.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Down {
++    id: i64,
++    x: i64,
++    y: i64,
++}
++
++/// A touch screen and pen's state between reports.
++pub struct Touchscreen {
++    profile: Profile,
++    /// The frame being assembled: how many contacts it states, how many
++    /// came, and those that are down.
++    expected: usize,
++    received: usize,
++    frame: Vec<Down>,
++    /// The finger the pointer follows.
++    primary: Option<i64>,
++    /// Fingers are down that the pointer does not follow, so none is taken
++    /// up until all have lifted.
++    waiting: bool,
++    pen_in_range: bool,
++    /// When the finger or pen in contact last reported.
++    heard: u64,
++    position: Option<(u16, u16)>,
++    buttons: u8,
++}
++
++impl Touchscreen {
++    pub fn new(profile: Profile) -> Self {
++        Self {
++            profile,
++            expected: 0,
++            received: 0,
++            frame: Vec::new(),
++            primary: None,
++            waiting: false,
++            pen_in_range: false,
++            heard: 0,
++            position: None,
++            buttons: 0,
++        }
++    }
++
++    pub fn profile(&self) -> &Profile {
++        &self.profile
++    }
++
++    /// Whether input report `id` is the pen's, whose position
++    /// [`Self::report`] gives in place of the shared translator.
++    pub fn reads_pen(&self, id: u8) -> bool {
++        matches!(&self.profile.pen, Some((_, ids, _)) if ids.contains(&id))
++    }
++
++    /// Read one report, given as its samples and the events decoded from it.
++    pub fn report(
++        &mut self,
++        descriptor: &Descriptor,
++        frame: &Frame,
++        events: &[Event],
++        now_us: u64,
++        inputs: &mut Vec<Input>,
++    ) {
++        if self.reads_pen(frame.id) {
++            self.pen(descriptor, frame, now_us, inputs);
++        }
++        for event in events {
++            if let Event::Touch(packet) = event
++                && let Some((app, surface)) = self.profile.touch
++                && packet.application == app
++            {
++                let count = packet.contact_count.unwrap_or(0);
++                self.contacts(count, &packet.contacts, surface, now_us, inputs);
++            }
++        }
++    }
++
++    fn contacts(
++        &mut self,
++        count: i64,
++        contacts: &[Contact],
++        surface: Surface,
++        now_us: u64,
++        inputs: &mut Vec<Input>,
++    ) {
++        if count > 0 {
++            self.expected = usize::try_from(count).map_or(MAX_CONTACTS, |n| n.min(MAX_CONTACTS));
++            self.received = 0;
++            self.frame.clear();
++        }
++        if self.expected == 0 {
++            return;
++        }
++        for contact in contacts {
++            // Slots past the stated count hold nothing.
++            if self.received == self.expected {
++                break;
++            }
++            self.received += 1;
++            if contact.tip == Some(true)
++                && contact.confidence != Some(false)
++                && let (Some(id), Some(x), Some(y)) = (contact.id, contact.x, contact.y)
++            {
++                self.frame.push(Down { id, x, y });
++            }
++        }
++        if self.received == self.expected {
++            (self.expected, self.received) = (0, 0);
++            let down = core::mem::take(&mut self.frame);
++            self.touched(&down, surface, now_us, inputs);
++        }
++    }
++
++    /// A whole frame of the fingers that are down.
++    fn touched(&mut self, down: &[Down], surface: Surface, now_us: u64, inputs: &mut Vec<Input>) {
++        if self.pen_in_range {
++            self.waiting = !down.is_empty();
++            return;
++        }
++        let followed = match self.primary {
++            Some(id) => down.iter().find(|finger| finger.id == id),
++            None if self.waiting => None,
++            None => down.first(),
++        };
++        self.primary = followed.map(|finger| finger.id);
++        self.waiting = followed.is_none() && !down.is_empty();
++        match followed {
++            Some(finger) => {
++                self.heard = now_us;
++                if self.buttons == 0 {
++                    // Another pointer may have moved since the last touch.
++                    self.position = None;
++                }
++                self.place(surface, finger.x, finger.y, inputs);
++                self.press(1, inputs);
++            }
++            None => self.press(0, inputs),
++        }
++    }
++
++    fn pen(
++        &mut self,
++        descriptor: &Descriptor,
++        frame: &Frame,
++        now_us: u64,
++        inputs: &mut Vec<Input>,
++    ) {
++        let Some((app, _, surface)) = self.profile.pen else {
++            return;
++        };
++        let value = |usage: u32| {
++            frame
++                .samples
++                .iter()
++                .filter(|sample| sample.usage == Some(usage) && !sample.null)
++                .filter(|sample| application(descriptor, sample.collection) == Some(app))
++                .find_map(|sample| match sample.value {
++                    Value::Scalar(value) => Some(value),
++                    Value::Bits(_) => None,
++                })
++        };
++        let on = |usage| value(usage).is_some_and(|value| value != 0);
++        if !on(IN_RANGE) {
++            // Out of range its position means nothing.
++            if core::mem::take(&mut self.pen_in_range) {
++                self.press(0, inputs);
++            }
++            return;
++        }
++        if !core::mem::replace(&mut self.pen_in_range, true) {
++            // A finger the pen takes over from ends where it was.
++            self.waiting |= self.primary.take().is_some();
++            self.position = None;
++            self.press(0, inputs);
++        }
++        self.heard = now_us;
++        if let (Some(x), Some(y)) = (value(X), value(Y)) {
++            self.place(surface, x, y, inputs);
++        }
++        // hid-input's BTN_TOUCH, BTN_STYLUS and BTN_STYLUS2: a click, a
++        // secondary click and a middle click.
++        let tip = u8::from(on(TIP) || on(ERASER));
++        self.press(
++            tip | u8::from(on(BARREL)) << 1 | u8::from(on(SECONDARY_BARREL)) << 2,
++            inputs,
++        );
++    }
++
++    fn place(&mut self, surface: Surface, x: i64, y: i64, inputs: &mut Vec<Input>) {
++        let position = (surface.x.scale(x), surface.y.scale(y));
++        if self.position.replace(position) != Some(position) {
++            let (x, y) = position;
++            inputs.push(Input::Move { x, y });
++        }
++    }
++
++    fn press(&mut self, buttons: u8, inputs: &mut Vec<Input>) {
++        if core::mem::replace(&mut self.buttons, buttons) != buttons {
++            inputs.push(Input::Buttons(buttons));
++        }
++    }
++
++    /// Lift a finger or pen the device has said nothing of for [`IDLE_US`]:
++    /// a lift that was lost would hold the button for good. Called only
++    /// when the device has no report left to read.
++    pub fn idle(&mut self, now_us: u64, inputs: &mut Vec<Input>) {
++        if (self.primary.is_some() || self.pen_in_range)
++            && now_us.wrapping_sub(self.heard) >= IDLE_US
++        {
++            self.release(inputs);
++        }
++    }
++
++    /// Lift everything: the device stopped or lost its state.
++    pub fn release(&mut self, inputs: &mut Vec<Input>) {
++        (self.expected, self.received) = (0, 0);
++        self.frame.clear();
++        self.primary = None;
++        self.waiting = false;
++        self.pen_in_range = false;
++        self.press(0, inputs);
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests;
+--- a/crates/stela-drivers/src/input.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/input.rs	2026-12-26 02:36:47
+@@ -17,6 +17,7 @@
+ pub mod rmi;
+ pub mod sfh;
+ pub mod touchpad;
++pub mod touchscreen;
+ mod trackstick;
+ pub mod virtio;
+ 
+diff -ruN base/crates/stela-driver-storage/src/sdhci/command.rs input/crates/stela-driver-storage/src/sdhci/command.rs
+--- a/crates/stela-driver-storage/src/sdhci/command.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-storage/src/sdhci/command.rs	2026-12-26 02:31:44
+@@ -386,6 +386,10 @@
+         bytes: usize,
+         read: bool,
+     ) -> Result<(Opcode, u32), BlockError> {
++        // Every block write passes here, so a read-only host sends none.
++        if !read && self.profile.read_only() {
++            return Err(BlockError::ReadOnly);
++        }
+         let medium = self.medium.as_ref().unwrap();
+         let address = if medium.sector_addressed {
+             lba
+diff -ruN base/crates/stela-driver-storage/src/sdhci/model.rs input/crates/stela-driver-storage/src/sdhci/model.rs
+--- a/crates/stela-driver-storage/src/sdhci/model.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-storage/src/sdhci/model.rs	2026-12-26 03:03:46
+@@ -796,10 +796,20 @@
+         c.bytes[0xec] = 0x81;
+         c.bytes[0xe0] = 0x20;
+         c.bytes[0xf1] = 0x50;
++        if c.seabird() {
++            c.bytes[0xf0..0xf4].copy_from_slice(&0x8080_7650u32.to_le_bytes());
++            c.bytes[0x3e4] = 0x11;
++        }
+         c.bytes[0x304..0x308].copy_from_slice(&0x9910_551au32.to_le_bytes());
+         c.bytes[0x354..0x358].copy_from_slice(&(1u32 << 16 | 10 << 20 | 0x43).to_le_bytes());
+         c
+     }
++    fn seabird(&self) -> bool {
++        self.bytes[2..4] == [0x21, 0x86]
++    }
++    pub fn set32(&mut self, at: usize, value: u32) {
++        self.bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
++    }
+     pub fn reg32(&self, at: usize) -> u32 {
+         u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap())
+     }
+@@ -824,15 +834,25 @@
+             assert_eq!(self.bytes[0xd3] & 0x80, 0, "O2 PCI write while locked");
+         }
+         if !self.ready && at != 0xd3 {
+-            let sequence = [
+-                (0xee, 1, 0x08),
+-                (0xec, 1, 0xa1),
+-                (0xe0, 1, 0x21),
+-                (0xe0, 1, 0x73),
+-                (0xe2, 1, 0x39),
+-                (0xe7, 1, 0x08),
+-                (0xf1, 1, 0x58),
+-            ];
++            let sequence: &[_] = if self.seabird() {
++                &[
++                    (0x304, 4, 0x2510_551a),
++                    (0x3e4, 4, 0x0040_0011),
++                    (0x300, 1, 0x55),
++                    (0xf0, 4, 0x8098_7650),
++                    (0x324, 4, 1),
++                ]
++            } else {
++                &[
++                    (0xee, 1, 0x08),
++                    (0xec, 1, 0xa1),
++                    (0xe0, 1, 0x21),
++                    (0xe0, 1, 0x73),
++                    (0xe2, 1, 0x39),
++                    (0xe7, 1, 0x08),
++                    (0xf1, 1, 0x58),
++                ]
++            };
+             assert_eq!(
+                 (at, width, value),
+                 sequence[self.step],
+@@ -852,7 +872,7 @@
+             }
+         }
+         self.bytes[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+-        if at == 0xd3 && value & 0x80 != 0 && self.step == 7 {
++        if at == 0xd3 && value & 0x80 != 0 && self.step == if self.seabird() { 5 } else { 7 } {
+             self.ready = true;
+         }
+         if self.read_fault_after_write == Some(at) {
+@@ -920,6 +940,10 @@
+         let mut m = self.0.borrow_mut();
+         m.reads += 1;
+         match at {
++            // SEABIRD1 states a 50 MHz base until its PLL is set.
++            CAPABILITIES if m.o2_chip.as_ref().is_some_and(|chip| !chip.borrow().ready) => {
++                m.caps & !(255 << 8) | 50 << 8
++            }
+             CAPABILITIES => m.caps,
+             CAPABILITIES2 => m.caps2,
+             MAX_CURRENT => m.max_current,
+diff -ruN base/crates/stela-driver-storage/src/sdhci/pci/o2micro/seabird.rs input/crates/stela-driver-storage/src/sdhci/pci/o2micro/seabird.rs
+--- a/crates/stela-driver-storage/src/sdhci/pci/o2micro/seabird.rs	1969-12-31 18:00:00
++++ b/crates/stela-driver-storage/src/sdhci/pci/o2micro/seabird.rs	2026-12-26 02:32:12
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Native adaptation of sdhci-pci-o2micro.c, Copyright 2013 BayHub Technology Ltd.
++// Authors: Peter Guo, Adam Lee, Ernest Zhang.
++//! SEABIRD1 (1217:8621): the SEABIRD case of `sdhci_pci_o2_probe` and the
++//! clock and power steps of `sdhci_pci_o2_set_clock` and
++//! `sdhci_pci_o2_set_power`. Capabilities are only right after
++//! [`prepare`]: its PLL setting raises the base clock they state.
++//!
++//! Linux reads none of these registers back, and which of their bits hold
++//! what was written is not documented, so only the write protection is
++//! checked here.
++use super::{DLL_SELECT, LOCK_WP, OUTPUT_CLOCK, PHASE, PLL_SETTING};
++use crate::{block::BlockError, bus::pci::ConfigSpace};
++
++const TUNING: u16 = 0x300;
++const MISC_CTRL2: u16 = 0xf0;
++const DETECT: u16 = 0x324;
++const FUNC_REG4: u16 = 0x3e4;
++const FREG4_ENABLE_CLK_SET: u32 = 1 << 22;
++const PLL_200M: u32 = 0x2510_0000;
++const LOCKED: u8 = 0x80;
++
++fn unlocked(
++    r: &mut dyn ConfigSpace,
++    operation: impl FnOnce(&mut dyn ConfigSpace) -> Result<(), BlockError>,
++) -> Result<(), BlockError> {
++    let lock = r.read8(LOCK_WP)?;
++    r.write8(LOCK_WP, lock & !LOCKED)?;
++    if r.read8(LOCK_WP)? & LOCKED != 0 {
++        return Err(BlockError::Unsupported(
++            "O2Micro SEABIRD1 configuration did not unlock",
++        ));
++    }
++    let result = operation(r);
++    // A failed access leaves the function to its owner, as the older parts do.
++    if matches!(&result, Err(BlockError::Config(_))) {
++        return result;
++    }
++    // Close the write-protection window whatever else the operation did.
++    let close = (|| {
++        let lock = r.read8(LOCK_WP)?;
++        r.write8(LOCK_WP, lock | LOCKED)?;
++        if r.read8(LOCK_WP)? & LOCKED == 0 {
++            return Err(BlockError::Unsupported(
++                "O2Micro SEABIRD1 configuration did not lock again",
++            ));
++        }
++        Ok(())
++    })();
++    result.and(close)
++}
++
++pub(in crate::sdhci) fn prepare(r: &mut dyn ConfigSpace) -> Result<(), BlockError> {
++    unlocked(r, |r| {
++        let pll = r.read32(PLL_SETTING)?;
++        if pll & 0xff00_0000 == 0x0100_0000 {
++            r.write32(PLL_SETTING, pll & 0xffff | 0x1f34_0000)?;
++        } else {
++            r.write32(PLL_SETTING, pll & 0xffff | PLL_200M)?;
++            let function = r.read32(FUNC_REG4)?;
++            r.write32(FUNC_REG4, function | FREG4_ENABLE_CLK_SET)?;
++        }
++        r.write8(TUNING, 0x55)?;
++        let misc = r.read32(MISC_CTRL2)?;
++        r.write32(MISC_CTRL2, misc & 0xffe7_ffff | 0x0018_0000)?;
++        r.write32(DETECT, 1)?;
++        Ok(())
++    })
++}
++
++/// The 200 MHz base clock and its plain output, for every timing below
++/// SDR104, which this driver does not run here.
++pub(in crate::sdhci) fn before_clock(r: &mut dyn ConfigSpace) -> Result<(), BlockError> {
++    unlocked(r, |r| {
++        let pll = r.read32(PLL_SETTING)?;
++        if pll & 0xffff_0000 != PLL_200M {
++            r.write32(PLL_SETTING, pll & 0xffff | PLL_200M)?;
++        }
++        let output = r.read32(OUTPUT_CLOCK)?;
++        r.write32(OUTPUT_CLOCK, output & !(DLL_SELECT | PHASE))?;
++        Ok(())
++    })
++}
++
++pub(in crate::sdhci) fn power_off(r: &mut dyn ConfigSpace) -> Result<(), BlockError> {
++    unlocked(r, |r| {
++        let output = r.read32(OUTPUT_CLOCK)?;
++        r.write32(OUTPUT_CLOCK, output & !DLL_SELECT)?;
++        Ok(())
++    })
++}
+diff -ruN base/crates/stela-driver-storage/src/sdhci/pci/o2micro.rs input/crates/stela-driver-storage/src/sdhci/pci/o2micro.rs
+--- a/crates/stela-driver-storage/src/sdhci/pci/o2micro.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-storage/src/sdhci/pci/o2micro.rs	2026-12-26 02:32:12
+@@ -5,6 +5,8 @@
+ use super::super::{BlockError, Clock, registers::*};
+ use crate::bus::pci::ConfigSpace;
+ 
++pub(in crate::sdhci) mod seabird;
++
+ const LOCK_WP: u16 = 0xd3;
+ const MULTI_VCC3V: u16 = 0xee;
+ const CLKREQ: u16 = 0xec;
+diff -ruN base/crates/stela-driver-storage/src/sdhci/pci.rs input/crates/stela-driver-storage/src/sdhci/pci.rs
+--- a/crates/stela-driver-storage/src/sdhci/pci.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-storage/src/sdhci/pci.rs	2026-12-26 03:03:46
+@@ -4,6 +4,10 @@
+ use super::{BlockError, Box, Rc, RefCell};
+ use crate::bus::pci::{ConfigSpace, Function};
+ mod o2micro;
++#[cfg(test)]
++pub(super) use o2micro::seabird::{
++    before_clock as seabird_before_clock, prepare as seabird_prepare,
++};
+ pub(super) use o2micro::stabilize as o2_stabilize;
+ 
+ const ENE: u16 = 0x1524;
+@@ -17,6 +21,7 @@
+ const O2_8221: u16 = 0x8221;
+ const O2_8320: u16 = 0x8320;
+ const O2_8321: u16 = 0x8321;
++const O2_SEABIRD1: u16 = 0x8621;
+ const QRK_SD: u16 = 0x08a7;
+ const MRST_SD0: u16 = 0x0807;
+ const MRST_SD1: u16 = 0x0808;
+@@ -31,6 +36,8 @@
+     IntelMrst0,
+     IntelMrstOther,
+     O2Legacy,
++    /// BayHub SEABIRD1. Read-only: its writes are proven on no hardware here.
++    O2Seabird,
+     Gli9750,
+     Gli9755,
+     Gli9767,
+@@ -45,6 +52,7 @@
+             (INTEL, MRST_SD0) => Self::IntelMrst0,
+             (INTEL, MRST_SD1 | MRST_SD2) => Self::IntelMrstOther,
+             (O2, O2_8220 | O2_8221 | O2_8320 | O2_8321) => Self::O2Legacy,
++            (O2, O2_SEABIRD1) => Self::O2Seabird,
+             (0x17a0, 0x9750) => Self::Gli9750,
+             (0x17a0, 0x9755) => Self::Gli9755,
+             (0x17a0, 0x9767) => Self::Gli9767,
+@@ -58,7 +66,14 @@
+     pub fn disable_adma(self) -> bool {
+         matches!(
+             self,
+-            Self::Ene712 | Self::Ene714 | Self::IntelMrst0 | Self::IntelMrstOther | Self::O2Legacy
++            Self::Ene712
++                | Self::Ene714
++                | Self::IntelMrst0
++                | Self::IntelMrstOther
++                | Self::O2Legacy
++                // Linux runs SEABIRD1's ADMA; PIO is the path kept here until
++                // the controller's DMA is proven, with bus mastering off.
++                | Self::O2Seabird
+         )
+     }
+     pub fn reset_after_ios(self) -> bool {
+@@ -88,8 +103,13 @@
+         }
+     }
+     pub fn retained_config(self) -> bool {
+-        self == Self::O2Legacy
++        matches!(self, Self::O2Legacy | Self::O2Seabird)
+     }
++    /// Cards on this host are published read-only and no block write command
++    /// is ever issued.
++    pub fn read_only(self) -> bool {
++        self == Self::O2Seabird
++    }
+     pub fn gli(self) -> bool {
+         matches!(
+             self,
+@@ -192,13 +212,28 @@
+         result
+     }
+     pub fn prepare(&mut self) -> Result<(), BlockError> {
+-        self.operation(o2micro::prepare)
++        if self.seabird() {
++            self.operation(o2micro::seabird::prepare)
++        } else {
++            self.operation(o2micro::prepare)
++        }
+     }
+     pub fn before_clock(&mut self) -> Result<(), BlockError> {
+-        self.operation(o2micro::before_clock)
++        if self.seabird() {
++            self.operation(o2micro::seabird::before_clock)
++        } else {
++            self.operation(o2micro::before_clock)
++        }
+     }
+     pub fn power_off(&mut self) -> Result<(), BlockError> {
+-        self.operation(o2micro::power_off)
++        if self.seabird() {
++            self.operation(o2micro::seabird::power_off)
++        } else {
++            self.operation(o2micro::power_off)
++        }
++    }
++    fn seabird(&self) -> bool {
++        Profile::select(self.identity as u16, (self.identity >> 16) as u16) == Profile::O2Seabird
+     }
+ }
+ struct OwnedFunction(RefCell<Function>);
+diff -ruN base/crates/stela-driver-storage/src/sdhci/protocol.rs input/crates/stela-driver-storage/src/sdhci/protocol.rs
+--- a/crates/stela-driver-storage/src/sdhci/protocol.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-storage/src/sdhci/protocol.rs	2026-12-26 02:32:12
+@@ -157,9 +157,11 @@
+         self.rca = 0;
+         let card = Session::new(self, 0).identify()?;
+         self.rca = card.rca;
++        let mut identity = card.identity;
++        identity.read_only |= self.profile.read_only();
+         Ok(Medium {
+             id: generation()?,
+-            identity: card.identity,
++            identity,
+             sector_addressed: card.sector_addressed,
+             info: card.info,
+             notify: card.notify,
+diff -ruN base/crates/stela-driver-storage/src/sdhci/uhs/tests.rs input/crates/stela-driver-storage/src/sdhci/uhs/tests.rs
+--- a/crates/stela-driver-storage/src/sdhci/uhs/tests.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-storage/src/sdhci/uhs/tests.rs	2026-12-26 02:32:12
+@@ -224,6 +224,7 @@
+         Profile::IntelMrst0,
+         Profile::IntelMrstOther,
+         Profile::O2Legacy,
++        Profile::O2Seabird,
+     ] {
+         let mut engine = host.inner.borrow_mut();
+         engine.profile = profile;
+diff -ruN base/crates/stela-driver-storage/src/sdhci.rs input/crates/stela-driver-storage/src/sdhci.rs
+--- a/crates/stela-driver-storage/src/sdhci.rs	2026-12-24 15:37:50
++++ b/crates/stela-driver-storage/src/sdhci.rs	2026-12-26 02:37:56
+@@ -1387,6 +1387,90 @@
+     }
+ 
+     #[test]
++    fn seabird1_is_set_up_before_its_capabilities_and_reads_its_card_only() {
++        assert_eq!(Profile::select(0x1217, 0x8621), Profile::O2Seabird);
++        assert_eq!(Profile::select(0x1217, 0x8620), Profile::Standard);
++        assert_eq!(Profile::select(0x1218, 0x8621), Profile::Standard);
++        for kind in [Kind::Sd, Kind::Mmc] {
++            let mut dma = TestRegion::new(128 * 1024 * 8);
++            let chip = Rc::new(RefCell::new(O2Chip::new(0x8621)));
++            let slot = o2_slot(&chip, kind, true);
++            // The card itself and its socket's switch allow writes.
++            assert!(slot.borrow().writable);
++            let control = Controller::model(Box::new(O2ConfigPort(chip.clone())), 0x8621_1217);
++            // The model holds the set-up to its order and widths.
++            control.borrow_mut().prepare().unwrap();
++            assert!(chip.borrow().ready);
++            assert_ne!(chip.borrow().reg32(0xd0) & (0x80 << 24), 0);
++            let mut host = o2_host(&mut dma, &slot, 0x8621, &control);
++            assert_eq!(host.inner.borrow().base_hz, 200_000_000);
++            let mut card = host.poll().unwrap().unwrap();
++            assert!(card.identity().read_only);
++            let disk = slot.borrow().disk.clone();
++            let mut bytes = [0; 1024];
++            card.read(4, &mut bytes).unwrap();
++            assert!(bytes == disk[4 * 512..6 * 512]);
++
++            assert_eq!(card.write(8, &[0x67; 1024]), Err(BlockError::ReadOnly));
++            let write = Command::Write {
++                lba: 8,
++                data: vec![0x67; 512],
++                fua: false,
++            };
++            assert_eq!(card.start(write), Err(BlockError::ReadOnly));
++            // Below the card's own checks too, no write command is formed.
++            let generation = card.generation;
++            assert_eq!(
++                host.inner
++                    .borrow_mut()
++                    .block_transfer(generation, 8, 512, false),
++                Err(BlockError::ReadOnly)
++            );
++            assert!(
++                slot.borrow()
++                    .commands
++                    .iter()
++                    .all(|(command, _, _)| !matches!(command, 24 | 25)),
++            );
++            assert!(slot.borrow().disk == disk);
++            assert!(
++                slot.borrow()
++                    .writes
++                    .iter()
++                    .all(|(at, _, v)| *at != TRANSFER_MODE || v & u32::from(DMA) == 0),
++                "PIO alone"
++            );
++            card.read(4, &mut bytes).unwrap();
++            card.shutdown(true).unwrap();
++            assert_ne!(chip.borrow().reg32(0xd0) & (0x80 << 24), 0);
++        }
++    }
++
++    #[test]
++    fn seabird1_keeps_the_low_pll_half_and_its_other_revision_value() {
++        let chip = Rc::new(RefCell::new(O2Chip::new(0x8621)));
++        let port = &mut O2ConfigPort(chip.clone());
++        chip.borrow_mut().ready = true;
++        chip.borrow_mut().set32(0x304, 0x0110_1234);
++        pci::seabird_prepare(port).unwrap();
++        assert_eq!(chip.borrow().reg32(0x304), 0x1f34_1234);
++        assert_eq!(chip.borrow().reg32(0x3e4), 0x11, "as Linux: not set here");
++        pci::seabird_before_clock(port).unwrap();
++        assert_eq!(chip.borrow().reg32(0x304), 0x2510_1234);
++        assert_eq!(chip.borrow().reg32(0x354), 0x43);
++    }
++
++    #[test]
++    fn seabird1_that_stays_locked_or_unlocked_is_refused() {
++        let chip = Rc::new(RefCell::new(O2Chip::new(0x8621)));
++        chip.borrow_mut().ignore_write = Some(0xd3);
++        let control = Controller::model(Box::new(O2ConfigPort(chip.clone())), 0x8621_1217);
++        assert!(control.borrow_mut().prepare().is_err());
++        assert_eq!(chip.borrow().reg32(0x304), 0x9910_551a, "nothing set");
++        assert!(control.borrow().healthy().is_err());
++    }
++
++    #[test]
+     fn o2_config_fault_after_effect_relocks_and_latches_shared_refusal() {
+         for after_effect in [false, true] {
+             let chip = Rc::new(RefCell::new(O2Chip::new(0x8220)));
+--- a/NOTICE	2026-12-24 15:37:50
++++ b/NOTICE	2026-12-26 03:09:26
+@@ -913,6 +913,10 @@
+   and scan-time clock
+     Linux cc9de5d4b5ab6459f5774946aa3195ad51236fa8; GPL-2.0-or-later
+     drivers/hid/hid-multitouch.c
++crates/stela-drivers/src/input/: Touch screens and pens as the pointer
++    Linux v6.12; GPL-2.0-or-later
++    drivers/hid/hid-input.c, drivers/hid/hid-multitouch.c,
++    drivers/hid/wacom_sys.c, drivers/hid/wacom_wac.c
+ crates/stela-drivers/src/input/: RMI4 transport and F01 control substrate
+     Linux a804c5742bff224d4cb4d25dd383554d598be32b; GPL-2.0-only
+     drivers/input/rmi4/rmi_bus.h, drivers/input/rmi4/rmi_driver.c,

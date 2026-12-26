@@ -1,0 +1,945 @@
+diff -ruN base/crates/stela-driver-audio/src/hda/lifecycle.rs audio/crates/stela-driver-audio/src/hda/lifecycle.rs
+--- base/crates/stela-driver-audio/src/hda/lifecycle.rs	2026-12-24 15:37:50
++++ audio/crates/stela-driver-audio/src/hda/lifecycle.rs	2026-12-26 02:30:27
+@@ -77,6 +77,7 @@
+         self.conexant_codecs.clear();
+         self.sigmatel_codecs.clear();
+         self.cirrus_codecs.clear();
++        self.yoga = None;
+         self.command_poisoned = false;
+         self.routing_failed = false;
+         self.lifecycle_failed = false;
+diff -ruN base/crates/stela-driver-audio/src/hda/realtek/yoga.rs audio/crates/stela-driver-audio/src/hda/realtek/yoga.rs
+--- base/crates/stela-driver-audio/src/hda/realtek/yoga.rs	1969-12-31 18:00:00
++++ audio/crates/stela-driver-audio/src/hda/realtek/yoga.rs	2026-12-26 02:39:42
+@@ -0,0 +1,430 @@
++// SPDX-License-Identifier: GPL-2.0-only
++//! The speakers and headphone jack of the Lenovo Yoga 7 2-in-1 14AKP10: an
++//! ALC287 whose codec subsystem is 17aa:391c, and no other board.
++//!
++//! Adapted from Linux sound/hda/codecs/realtek/{alc269,realtek}.c at
++//! a804c5742bff224d4cb4d25dd383554d598be32b (GPL-2.0-or-later):
++//! `alc269_probe`'s ALC287 (`alc_fill_eapd_coef`, `alc225_init`),
++//! `alc_auto_init_amp`, and what `alc269_fixup_tbl` names for this subsystem,
++//! `ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK_PIN` with its chained
++//! `ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK` verbs, the only amplifier values used
++//! here. The PCI subsystem is not the key: 17aa:38b5 is also a Legion's, with
++//! other amplifiers, which is why Linux matches the codec's.
++//!
++//! Both speaker pins (0x14 the speaker bar, 0x17 the bass) play converter 2
++//! and the jack (0x21) converter 3, all on the one stream, as Linux's
++//! `preferred_pairs` and multi-output PCM do. The speakers' pin controls go
++//! to 0 while something is in the jack, as `do_automute` does.
++//!
++//! The converters are set below Linux's 0 dB, to the gains this laptop was
++//! heard playing well at under macOS 26 with VoodooHDA (its codec dump of
++//! 2026-12-12): the guest's own volume starts at full.
++use super::{CoefficientChange, RealtekCommonReport, headphone::DepopControl};
++use crate::{
++    Direction, Error, Timer,
++    hda::{AnalogRoute, CodecGraph, Controller, PinSense, Registers, StreamId, Verb},
++};
++use alloc::vec::Vec;
++
++const ALC287: u32 = 0x10ec_0287;
++const SUBSYSTEM: u32 = 0x17aa_391c;
++
++const SPEAKER_BAR: u8 = 0x14;
++const BASS: u8 = 0x17;
++const HEADPHONE: u8 = 0x21;
++const SPEAKER_CONVERTER: u8 = 2;
++const HEADPHONE_CONVERTER: u8 = 3;
++/// Every pin with the converter it plays.
++const OUTPUTS: [(u8, u8); 3] = [
++    (SPEAKER_BAR, SPEAKER_CONVERTER),
++    (BASS, SPEAKER_CONVERTER),
++    (HEADPHONE, HEADPHONE_CONVERTER),
++];
++/// The converters' amplifiers: 0x57 steps of 0.75 dB up to 0 dB.
++const CONVERTER_AMPLIFIER: u32 = 0x0002_5757;
++/// -15.75 dB and -5.25 dB.
++const SPEAKER_GAIN: u8 = 0x42;
++const HEADPHONE_GAIN: u8 = 0x50;
++/// A pin's output amplifier: a mute and no gain.
++const PIN_AMPLIFIER: u32 = 0x8000_0000;
++
++const PIN_OUT: u32 = 1 << 4;
++const PIN_HEADPHONE: u32 = 1 << 3;
++const PIN_EAPD: u32 = 1 << 16;
++const PIN_TRIGGER: u32 = 1 << 1;
++const PIN_PRESENCE: u32 = 1 << 2;
++
++/// `PIN_OUT` and `PIN_HP`, as pin widget controls.
++const DRIVE: u8 = 0x40;
++const DRIVE_HEADPHONE: u8 = 0xc0;
++
++const VENDOR: u8 = 0x20;
++
++/// Time between two looks at the jack while the stream runs, and how many
++/// that agree switch the speakers.
++const JACK_POLL_US: u64 = 250_000;
++const JACK_LOOKS: u8 = 2;
++
++/// `ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK`, in its order: coefficient 0x24
++/// names a speaker's amplifier, then each command goes to 0x26 and the
++/// three after it, the codec moving its index on after each write.
++const AMPLIFIERS: [(u16, [[u16; 4]; 4]); 2] = [
++    (
++        0x41, // enable left speaker
++        [
++            [0x0c, 0, 0x1a, 0xb020],
++            [0x0f, 0, 0x42, 0xb020],
++            [0x10, 0, 0x40, 0xb020],
++            [0x02, 0, 0x00, 0xb020],
++        ],
++    ),
++    (
++        0x46, // enable right speaker
++        [
++            [0x0c, 0, 0x2a, 0xb020],
++            [0x0f, 0, 0x46, 0xb020],
++            [0x10, 0, 0x44, 0xb020],
++            [0x02, 0, 0x00, 0xb020],
++        ],
++    ),
++];
++
++/// What the bind-time initialization applied, before any route.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct RealtekYogaReport {
++    pub common: RealtekCommonReport,
++    pub headphone_sense: PinSense,
++}
++
++impl RealtekYogaReport {
++    /// The pin the output is named by; the bass pin and the jack go with it.
++    pub const SPEAKER_PIN: u8 = SPEAKER_BAR;
++    pub const HEADPHONE_PIN: u8 = HEADPHONE;
++}
++
++/// The bound codec, for the controller's generation.
++#[derive(Clone, Copy, Debug)]
++pub(in crate::hda) struct State {
++    codec: u8,
++    /// The stream playing its outputs, once routed.
++    stream: Option<StreamId>,
++    /// Whether the speakers are off for the jack.
++    plugged: bool,
++    /// Looks in a row that found the other state.
++    differing: u8,
++    looked: u64,
++    /// The jack's reads failed: left as it is, the sound going on.
++    abandoned: bool,
++}
++
++/// The widgets the board's profile was written for, so a codec that
++/// describes itself otherwise keeps its standard widgets.
++fn topology(graph: &CodecGraph) -> bool {
++    let converters = [SPEAKER_CONVERTER, HEADPHONE_CONVERTER]
++        .into_iter()
++        .all(|node| {
++            graph
++                .widget(node)
++                .is_some_and(|widget| widget.output_amplifier == Some(CONVERTER_AMPLIFIER))
++        });
++    converters
++        && OUTPUTS.into_iter().all(|(pin, converter)| {
++            let needed = PIN_OUT
++                | match pin {
++                    SPEAKER_BAR => PIN_EAPD,
++                    HEADPHONE => PIN_EAPD | PIN_HEADPHONE | PIN_PRESENCE,
++                    _ => 0,
++                };
++            graph.widget(pin).is_some_and(|widget| {
++                widget.output_amplifier == Some(PIN_AMPLIFIER)
++                    && widget.pin_capabilities.is_some_and(|caps| {
++                        caps != u32::MAX && caps & needed == needed && caps & PIN_TRIGGER == 0
++                    })
++                    && widget.connections.contains(&converter)
++                    && graph
++                        .analog_route(Direction::Playback, pin, converter)
++                        .is_ok_and(|route| route.nodes() == [pin, converter])
++            })
++        })
++}
++
++impl<R: Registers, T: Timer> Controller<R, T> {
++    /// An ALC287's codec subsystem, as its function group answers it, and
++    /// whether that and its widgets are this board's. `None` for any other
++    /// codec, which is asked nothing.
++    pub(in crate::hda) fn alc287_board(&mut self, graph: &CodecGraph) -> Option<(u32, bool)> {
++        if graph.vendor_id != ALC287 {
++            return None;
++        }
++        let verb = Verb::short(graph.address, 1, 0xf20, 0).ok()?;
++        let subsystem = self.verb(verb).ok()?;
++        Some((subsystem, subsystem == SUBSYSTEM && topology(graph)))
++    }
++
++    pub(in crate::hda) fn manages_yoga_codec(&self, codec: u8) -> bool {
++        self.yoga.is_some_and(|state| state.codec == codec)
++    }
++
++    /// Linux's probe and init of this codec before its paths are set up:
++    /// `alc_fill_eapd_coef`, then `alc225_init`. Its second jack pin, 0x16,
++    /// is no pin on this silicon and is not sensed.
++    pub(in crate::hda) fn initialize_yoga_codec(
++        &mut self,
++        graph: &CodecGraph,
++    ) -> Result<RealtekYogaReport, Error> {
++        self.minimum_guard()?;
++        self.realtek_common_guard(graph)?;
++        if self.yoga.is_some() || !topology(graph) {
++            return Err(Error::UnsupportedTopology);
++        }
++        let (codec_id, revision_id, subsystem_id, vendor_power) =
++            self.realtek_common_identity(graph)?;
++        // alc269_probe's ALC5505 DSP hook replaces alc225_init.
++        if (codec_id, subsystem_id) != (ALC287, SUBSYSTEM)
++            || self.realtek_parameter(graph.address, 0x51, 0)? != 0
++        {
++            return Err(Error::UnsupportedTopology);
++        }
++        let result = (|| {
++            self.power_d0(graph.address, 1)?;
++            if vendor_power {
++                self.power_d0(graph.address, VENDOR)?;
++            }
++            for node in [
++                SPEAKER_CONVERTER,
++                HEADPHONE_CONVERTER,
++                SPEAKER_BAR,
++                BASS,
++                HEADPHONE,
++            ] {
++                if graph
++                    .widget(node)
++                    .is_some_and(|widget| widget.power_states.is_some())
++                {
++                    self.power_d0(graph.address, node)?;
++                }
++            }
++            let mut coefficients: Vec<CoefficientChange> = Vec::new();
++            coefficients.push(self.clear_coefficient_bits(graph.address, 0x10, 1 << 9)?);
++            let previous = self.read_coefficient(graph.address, 0x08)?;
++            coefficients.push(self.write_coefficient_observed(
++                graph.address,
++                0x08,
++                previous,
++                0x4ab7,
++            )?);
++            self.delay(30_000)?;
++            let headphone_sense = self.poll_pin_sense_policy(graph, HEADPHONE, false)?;
++            if headphone_sense.present {
++                self.delay(2_000)?;
++                self.depop_control(graph.address, DepopControl::HeadphonePower, 1)?;
++                self.route_control(graph.address, HEADPHONE, 0x707, 0xf07, DRIVE)?;
++                self.delay(75_000)?;
++                self.headphone_unmute_zero(graph.address, HEADPHONE)?;
++                self.delay(75_000)?;
++                coefficients.push(self.clear_coefficient_bits(graph.address, 0x4a, 3 << 10)?);
++                self.depop_control(graph.address, DepopControl::HeadphonePower, 4)?;
++            }
++            Ok(RealtekYogaReport {
++                common: RealtekCommonReport {
++                    codec_id,
++                    revision_id,
++                    subsystem_id,
++                    coefficients,
++                },
++                headphone_sense,
++            })
++        })();
++        match &result {
++            Ok(report) => {
++                self.yoga = Some(State {
++                    codec: graph.address,
++                    stream: None,
++                    plugged: report.headphone_sense.present,
++                    differing: 0,
++                    looked: self.timer.now_us(),
++                    abandoned: false,
++                });
++            }
++            Err(_) => self.routing_failed = true,
++        }
++        result
++    }
++
++    fn yoga_amplifier(&mut self, codec: u8, node: u8, value: u8) -> Result<(), Error> {
++        self.verb(Verb::long(codec, node, 3, 0xb000 | u16::from(value))?)?;
++        for channel in [0xa000, 0x8000] {
++            if self.verb(Verb::long(codec, node, 11, channel)?)? != u32::from(value) {
++                return Err(Error::RouteRejected);
++            }
++        }
++        Ok(())
++    }
++
++    fn yoga_speakers(&mut self, codec: u8, on: bool) -> Result<(), Error> {
++        for pin in [SPEAKER_BAR, BASS] {
++            self.route_control(codec, pin, 0x707, 0xf07, if on { DRIVE } else { 0 })?;
++        }
++        Ok(())
++    }
++
++    /// Put stopped stream `id` on both speakers and the jack. A failure
++    /// after the first write refuses routes until the controller is reset.
++    pub(in crate::hda) fn configure_yoga_outputs(
++        &mut self,
++        graph: &CodecGraph,
++        id: StreamId,
++    ) -> Result<(), Error> {
++        self.vendor_codec_guard(graph)?;
++        self.require_routing_stopped()?;
++        let codec = graph.address;
++        let state = self
++            .yoga
++            .filter(|state| state.codec == codec && state.stream.is_none())
++            .ok_or(Error::RouteInUse)?;
++        if !topology(graph) {
++            return Err(Error::UnsupportedTopology);
++        }
++        // Two channels from the first: both pairs play the same stereo.
++        if self.stream_format(id)?.channels != 2 {
++            return Err(Error::InvalidFormat);
++        }
++        let routes = OUTPUTS
++            .into_iter()
++            .map(|(pin, converter)| graph.analog_route(Direction::Playback, pin, converter))
++            .collect::<Result<Vec<AnalogRoute>, Error>>()?;
++        for converter in [SPEAKER_CONVERTER, HEADPHONE_CONVERTER] {
++            self.validate_converter(graph, converter, id, 0)?;
++        }
++        if self
++            .routes
++            .iter()
++            .any(|(owner, route)| *owner == id || route.codec_address() == codec)
++            || self
++                .converter_bindings
++                .iter()
++                .any(|binding| binding.stream == id || binding.codec == codec)
++            || self
++                .codec_controls
++                .iter()
++                .any(|(_, used, _)| *used == codec)
++        {
++            return Err(Error::RouteInUse);
++        }
++        let result = (|| {
++            // Silent before anything is switched.
++            for (pin, _) in OUTPUTS {
++                self.yoga_amplifier(codec, pin, 0x80)?;
++            }
++            for (converter, gain) in [
++                (SPEAKER_CONVERTER, SPEAKER_GAIN),
++                (HEADPHONE_CONVERTER, HEADPHONE_GAIN),
++            ] {
++                self.yoga_amplifier(codec, converter, gain)?;
++            }
++            for (pin, converter) in OUTPUTS {
++                let connections = &graph
++                    .widget(pin)
++                    .ok_or(Error::InvalidCodecGraph)?
++                    .connections;
++                if connections.len() > 1 {
++                    let index = connections
++                        .iter()
++                        .position(|node| *node == converter)
++                        .and_then(|index| u8::try_from(index).ok())
++                        .ok_or(Error::InvalidCodecGraph)?;
++                    self.route_control(codec, pin, 0x701, 0xf01, index)?;
++                }
++            }
++            for converter in [SPEAKER_CONVERTER, HEADPHONE_CONVERTER] {
++                self.bind_converter(graph, converter, id, 0)?;
++            }
++            self.route_control(codec, HEADPHONE, 0x707, 0xf07, DRIVE_HEADPHONE)?;
++            self.yoga_speakers(codec, !state.plugged)?;
++            // alc_auto_setup_eapd's one pin here that has EAPD; the jack's
++            // is on as the codec powers up and was so on this laptop.
++            for pin in [SPEAKER_BAR, HEADPHONE] {
++                self.route_control(codec, pin, 0x70c, 0xf0c, 2)?;
++            }
++            for (pin, _) in OUTPUTS {
++                self.yoga_amplifier(codec, pin, 0)?;
++            }
++            Ok(())
++        })();
++        if result.is_err() {
++            self.routing_failed = true;
++            return result;
++        }
++        for route in routes {
++            self.routes.push((id, route));
++        }
++        if let Some(state) = &mut self.yoga {
++            state.stream = Some(id);
++        }
++        Ok(())
++    }
++
++    /// The board's amplifier commands, after its paths and EAPD as
++    /// `alc_init` applies them (`snd_hda_apply_verbs`) and, like there, not
++    /// read back: the values go to the amplifiers, not to coefficients.
++    pub(in crate::hda) fn enable_yoga_amplifiers(&mut self, codec: u8) -> Result<(), Error> {
++        self.minimum_guard()?;
++        if self.routing_failed || self.yoga.is_none_or(|state| state.stream.is_none()) {
++            return Err(Error::NeedsReset);
++        }
++        let result = (|| {
++            for (speaker, commands) in AMPLIFIERS {
++                self.verb(Verb::long(codec, VENDOR, 5, 0x24)?)?;
++                self.verb(Verb::long(codec, VENDOR, 4, speaker)?)?;
++                for command in commands {
++                    self.verb(Verb::long(codec, VENDOR, 5, 0x26)?)?;
++                    for value in command {
++                        self.verb(Verb::long(codec, VENDOR, 4, value)?)?;
++                    }
++                }
++            }
++            Ok(())
++        })();
++        if result.is_err() {
++            self.routing_failed = true;
++        }
++        result
++    }
++
++    /// While the board's stream `id` runs, look at its jack now and then and
++    /// turn the speakers off or on with it. Nothing on any other codec. A
++    /// jack that stops answering is left as it is: the sound goes on.
++    pub fn follow_headphone_jack(&mut self, id: StreamId) {
++        let now = self.timer.now_us();
++        let Some(mut state) = self.yoga else {
++            return;
++        };
++        if state.stream != Some(id)
++            || state.abandoned
++            || now.wrapping_sub(state.looked) < JACK_POLL_US
++        {
++            return;
++        }
++        state.looked = now;
++        let result = (|| {
++            let raw = self.verb(Verb::short(state.codec, HEADPHONE, 0xf09, 0)?)?;
++            if raw == u32::MAX {
++                return Err(Error::RouteRejected);
++            }
++            let plugged = raw & (1 << 31) != 0;
++            if plugged == state.plugged {
++                state.differing = 0;
++                return Ok(());
++            }
++            state.differing += 1;
++            if state.differing >= JACK_LOOKS {
++                self.yoga_speakers(state.codec, !plugged)?;
++                state.plugged = plugged;
++                state.differing = 0;
++            }
++            Ok(())
++        })();
++        state.abandoned = result.is_err();
++        self.yoga = Some(state);
++    }
++}
+diff -ruN base/crates/stela-driver-audio/src/hda/realtek.rs audio/crates/stela-driver-audio/src/hda/realtek.rs
+--- base/crates/stela-driver-audio/src/hda/realtek.rs	2026-12-24 15:37:50
++++ audio/crates/stela-driver-audio/src/hda/realtek.rs	2026-12-26 02:39:42
+@@ -24,7 +24,10 @@
+ mod headphone;
+ pub use headphone::{OutputPins, RealtekAlc256Report, RealtekHeadphoneReport};
+ mod dual_headphone;
++mod yoga;
+ pub use dual_headphone::{RealtekDualHeadphoneReport, RealtekHeadphoneRoute};
++pub use yoga::RealtekYogaReport;
++pub(super) use yoga::State as YogaState;
+ 
+ const PROCESSING: u8 = 0x20;
+ const GET_PARAMETER: u16 = 0xf00;
+diff -ruN base/crates/stela-driver-audio/src/hda/routing.rs audio/crates/stela-driver-audio/src/hda/routing.rs
+--- base/crates/stela-driver-audio/src/hda/routing.rs	2026-12-24 15:37:50
++++ audio/crates/stela-driver-audio/src/hda/routing.rs	2026-12-26 02:30:27
+@@ -631,6 +631,17 @@
+         if self.manages_realtek_codec(graph.address) {
+             return self.configure_realtek_route(graph, route, id, channel, options);
+         }
++        if self.manages_yoga_codec(graph.address) {
++            // Its speakers and jack are one output, whichever is named.
++            if route.token != self.token
++                || route.codec != graph.address
++                || route.direction != Direction::Playback
++                || channel != 0
++            {
++                return Err(Error::UnsupportedTopology);
++            }
++            return self.configure_yoga_outputs(graph, id);
++        }
+         if self.manages_sigmatel_codec(graph.address) {
+             return self.configure_sigmatel_route(graph, route, id, channel, options);
+         }
+diff -ruN base/crates/stela-driver-audio/src/hda/setup.rs audio/crates/stela-driver-audio/src/hda/setup.rs
+--- base/crates/stela-driver-audio/src/hda/setup.rs	2026-12-24 15:37:50
++++ audio/crates/stela-driver-audio/src/hda/setup.rs	2026-12-26 02:39:42
+@@ -3,8 +3,8 @@
+ //! Linux's codec patch table selects its patch driver.
+ use super::{
+     Alc269CommonReport, CirrusReport, CodecGraph, ConexantHeadsetInitialization, ConexantReport,
+-    Controller, RealtekAlc256Report, RealtekReport, Registers, SigmatelReport, cirrus, conexant,
+-    realtek, sigmatel,
++    Controller, RealtekAlc256Report, RealtekReport, RealtekYogaReport, Registers, SigmatelReport,
++    cirrus, conexant, realtek, sigmatel,
+ };
+ use crate::{Error, Timer};
+ 
+@@ -16,6 +16,12 @@
+     Alc269(Alc269CommonReport),
+     /// Linux's ALC256 init, before any route.
+     Alc256(RealtekAlc256Report),
++    /// The Lenovo Yoga 7 14AKP10's ALC287, whose speakers and jack are one
++    /// output that follows the jack itself.
++    Yoga(RealtekYogaReport),
++    /// An ALC287 of a board without a profile here, by its codec subsystem;
++    /// otherwise as [`Self::Standard`].
++    Alc287(u32),
+     Cirrus(CirrusReport),
+     Conexant(ConexantReport),
+     ConexantHeadset(ConexantHeadsetInitialization),
+@@ -91,6 +97,25 @@
+                 }
+                 kept(f, &report.common)
+             }
++            Self::Yoga(report) => {
++                write!(
++                    f,
++                    "Realtek ALC287 of a Yoga 7 14AKP10, speaker pins 0x14 and 0x17, headphone pin \
++                     0x21 ({})",
++                    if report.headphone_sense.present {
++                        "plugged in"
++                    } else {
++                        "empty"
++                    }
++                )?;
++                kept(f, &report.common)
++            }
++            Self::Alc287(subsystem) => write!(
++                f,
++                "standard widgets, ALC287 codec subsystem {:04x}:{:04x} without a board profile",
++                subsystem >> 16,
++                subsystem & 0xffff
++            ),
+             Self::Cirrus(report) => write!(f, "Cirrus {:?}", report.profile),
+             Self::Conexant(_) => f.write_str("Conexant"),
+             Self::ConexantHeadset(_) => f.write_str("Conexant headset"),
+@@ -112,6 +137,12 @@
+         } else if id == 0x10ec_0256 {
+             self.initialize_realtek_alc256(graph)
+                 .map(CodecSetup::Alc256)
++        } else if let Some((subsystem, yoga)) = self.alc287_board(graph) {
++            if yoga {
++                self.initialize_yoga_codec(graph).map(CodecSetup::Yoga)
++            } else {
++                Ok(CodecSetup::Alc287(subsystem))
++            }
+         } else if realtek::managed(id, graph.revision_id) {
+             let report = if self.realtek_oem_selected(graph)? {
+                 self.initialize_realtek_oem_codec(graph)
+@@ -139,9 +170,13 @@
+     /// route is configured: a Conexant codec's EAPD pins, which with more
+     /// than two of them only Linux's `cx_auto_vmaster_hook` turns on (with
+     /// fewer, the setup already did and this writes the same value).
+-    /// SigmaTel's setup turned its own on; no other codec is touched.
++    /// SigmaTel's setup turned its own on. The Yoga's ALC287 has its speaker
++    /// amplifiers commanded on; no other codec is touched.
+     pub fn enable_codec_outputs(&mut self, graph: &CodecGraph) -> Result<(), Error> {
+         self.minimum_guard()?;
++        if self.manages_yoga_codec(graph.address) {
++            self.enable_yoga_amplifiers(graph.address)?;
++        }
+         if self.manages_conexant_codec(graph.address) {
+             self.set_conexant_outputs_enabled(graph, true)?;
+         }
+diff -ruN base/crates/stela-driver-audio/src/hda/tests/model/verbs.rs audio/crates/stela-driver-audio/src/hda/tests/model/verbs.rs
+--- base/crates/stela-driver-audio/src/hda/tests/model/verbs.rs	2026-12-24 15:37:50
++++ audio/crates/stela-driver-audio/src/hda/tests/model/verbs.rs	2026-12-26 02:34:22
+@@ -457,7 +457,7 @@
+                 .unwrap_or(&0),
+             0xf1c => *self.pin_defaults.get(&node).unwrap_or(&0x0101_4010),
+             0xf09 => *self.pin_senses.get(&node).unwrap_or(&0),
+-            0xf20 => 0x1043_8693,
++            0xf20 => self.subsystem,
+             0x709 => {
+                 self.sense_triggers.push(node);
+                 0
+diff -ruN base/crates/stela-driver-audio/src/hda/tests/model.rs audio/crates/stela-driver-audio/src/hda/tests/model.rs
+--- base/crates/stela-driver-audio/src/hda/tests/model.rs	2026-12-24 15:37:50
++++ audio/crates/stela-driver-audio/src/hda/tests/model.rs	2026-12-26 02:34:22
+@@ -36,6 +36,8 @@
+     pub(super) codec_ready_after_resets: u8,
+     pub(super) drop_reply_until_resets: u8,
+     pub(super) codec_vendor_overrides: BTreeMap<u8, u32>,
++    /// The codec subsystem its function group answers.
++    pub(super) subsystem: u32,
+     pub(super) reset_exit_stuck: bool,
+     pub(super) command_stop_stuck: bool,
+     pub(super) corb_reset_stuck: bool,
+@@ -162,6 +164,7 @@
+             codec_ready_after_resets: 0,
+             drop_reply_until_resets: 0,
+             codec_vendor_overrides: BTreeMap::new(),
++            subsystem: 0x1043_8693,
+             reset_exit_stuck: false,
+             command_stop_stuck: false,
+             corb_reset_stuck: false,
+diff -ruN base/crates/stela-driver-audio/src/hda/tests/realtek_yoga.rs audio/crates/stela-driver-audio/src/hda/tests/realtek_yoga.rs
+--- base/crates/stela-driver-audio/src/hda/tests/realtek_yoga.rs	1969-12-31 18:00:00
++++ audio/crates/stela-driver-audio/src/hda/tests/realtek_yoga.rs	2026-12-26 02:39:42
+@@ -0,0 +1,240 @@
++// SPDX-License-Identifier: GPL-2.0-only
++//! The Lenovo Yoga 7 14AKP10's ALC287, its widgets as the laptop's codec
++//! dump of 2026-12-12 has them: only that board's subsystem is given the
++//! speaker amplifier commands, and the speakers follow the jack.
++use super::*;
++
++const YOGA: u32 = 0x17aa_391c;
++
++fn yoga_model(present: bool) -> Rc<RefCell<Model>> {
++    let model = Model::new(16);
++    {
++        let mut m = model.borrow_mut();
++        m.constant_reply = None;
++        for (node, parameter, value) in [
++            (0, 0, 0x10ec_0287),
++            (0, 2, 0x0010_0002),
++            (0, 4, (1 << 16) | 1),
++            (1, 5, 1),
++            (1, 0x0f, 0xf),
++            (1, 4, (2 << 16) | 36),
++            // Two converters: 48 kHz, 16, 20 and 24 bits.
++            (2, 9, 0x41d),
++            (2, 0x0a, 0x000e_0040),
++            (2, 0x0b, 1),
++            (2, 0x0f, 0xf),
++            (2, 0x12, 0x0002_5757),
++            (3, 9, 0x41d),
++            (3, 0x0a, 0x000e_0040),
++            (3, 0x0b, 1),
++            (3, 0x0f, 0xf),
++            (3, 0x12, 0x0002_5757),
++            // One without an amplifier, and an input, on the bass pin's list.
++            (6, 9, 0x411),
++            (6, 0x0a, 0x000e_0040),
++            (6, 0x0b, 1),
++            (6, 0x0f, 0xf),
++            (8, 9, 0x0010_0011),
++            (8, 0x0a, 0x000e_0560),
++            (8, 0x0b, 1),
++            (0x14, 9, 0x0040_058d),
++            (0x14, 0x0c, 0x0001_0014),
++            (0x14, 0x0e, 1),
++            (0x14, 0x0f, 0xf),
++            (0x14, 0x12, 0x8000_0000),
++            (0x17, 9, 0x0040_058d),
++            (0x17, 0x0c, 0x1c),
++            (0x17, 0x0e, 4),
++            (0x17, 0x0f, 0xf),
++            (0x17, 0x12, 0x8000_0000),
++            (0x20, 9, 0x00f0_0040),
++            (0x21, 9, 0x0040_058d),
++            (0x21, 0x0c, 0x0001_001c),
++            (0x21, 0x0e, 2),
++            (0x21, 0x0f, 0xf),
++            (0x21, 0x12, 0x8000_0000),
++        ] {
++            m.parameters.insert((node, parameter), value);
++        }
++        m.connection_words.insert((0x14, 0), 2);
++        m.connection_words.insert((0x17, 0), 0x0806_0302);
++        m.connection_words.insert((0x21, 0), 0x0302);
++        m.pin_defaults.insert(0x14, 0x9017_0120);
++        m.pin_defaults.insert(0x17, 0x9017_0110);
++        m.pin_defaults.insert(0x21, 0x0321_1030);
++        m.pin_senses.insert(0x21, if present { 1 << 31 } else { 0 });
++        for pin in [0x14, 0x21] {
++            m.route_controls.insert((pin, 0xf0c), 2);
++        }
++        m.coefficients.insert((0x20, 0x10), 0xa7ff);
++        m.coefficients.insert((0x20, 0x4a), 0x2fff);
++        m.coefficients.insert((0x57, 4), 0xab07);
++        m.subsystem = YOGA;
++    }
++    model
++}
++
++fn started(model: &Rc<RefCell<Model>>, fixture: &mut Fixture) -> (Host, CodecGraph, StreamId) {
++    let mut controller = create(model, fixture, config()).unwrap();
++    let graph = controller.enumerate_codec(0).unwrap();
++    let setup = controller.initialize_codec(&graph).unwrap();
++    assert!(matches!(setup, CodecSetup::Yoga(_)), "{setup}");
++    let stream = controller
++        .allocate_stream(
++            Direction::Playback,
++            stereo(),
++            128,
++            8,
++            &mut fixture.allocator,
++        )
++        .unwrap();
++    let route = graph.analog_route(Direction::Playback, 0x14, 2).unwrap();
++    let options = PinOptions::Playback {
++        headphone: false,
++        eapd: Some(true),
++    };
++    controller
++        .configure_analog_route(&graph, &route, stream, 0, options)
++        .unwrap();
++    controller.enable_codec_outputs(&graph).unwrap();
++    controller.start_live_playback(stream).unwrap();
++    (controller, graph, stream)
++}
++
++fn pin(model: &Rc<RefCell<Model>>, node: u8) -> Option<u8> {
++    model.borrow().route_controls.get(&(node, 0xf07)).copied()
++}
++
++/// The vendor node's writes from `start` on: (verb, value).
++fn vendor(model: &Rc<RefCell<Model>>, start: usize) -> Vec<(u32, u32)> {
++    model.borrow().commands[start..]
++        .iter()
++        .filter(|command| (*command >> 20) & 127 == 0x20 && matches!((*command >> 16) & 15, 4 | 5))
++        .map(|command| ((command >> 16) & 15, command & 0xffff))
++        .collect()
++}
++
++#[test]
++fn both_speaker_pairs_and_the_jack_play_the_one_stream() {
++    let mut fixture = Fixture::new();
++    let model = yoga_model(false);
++    let (_controller, _, _) = started(&model, &mut fixture);
++    let m = model.borrow();
++    // alc_fill_eapd_coef.
++    assert_eq!(m.coefficients[&(0x20, 0x10)], 0xa5ff);
++    assert_eq!(m.coefficients[&(0x20, 0x08)], 0x4ab7);
++    // An empty jack has no depop power-up.
++    assert_eq!(m.coefficients[&(0x57, 4)], 0xab07);
++    assert_eq!(m.route_controls[&(0x14, 0xf07)], 0x40);
++    assert_eq!(m.route_controls[&(0x17, 0xf07)], 0x40);
++    assert_eq!(m.route_controls[&(0x21, 0xf07)], 0xc0);
++    // The bass from converter 2, the jack from 3.
++    assert_eq!(m.route_controls[&(0x17, 0xf01)], 0);
++    assert_eq!(m.route_controls[&(0x21, 0xf01)], 1);
++    let stream = m.route_controls.get(&(2, 0xf06)).copied();
++    assert_eq!(stream, m.route_controls.get(&(3, 0xf06)).copied());
++    for (node, gain) in [(2, 0x42), (3, 0x50), (0x14, 0), (0x17, 0), (0x21, 0)] {
++        for channel in [0, 1] {
++            assert_eq!(m.amplifiers[&(node, true, 0, channel)], gain, "{node:#x}");
++        }
++    }
++}
++
++/// Every vendor command after the coefficients of the bind is Linux's
++/// `ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK`, in its order and no other, and
++/// comes once the pins are driven and before the stream runs.
++#[test]
++fn the_amplifiers_are_given_linuxs_commands_alone() {
++    let mut fixture = Fixture::new();
++    let model = yoga_model(false);
++    let (_controller, _, _) = started(&model, &mut fixture);
++    let first = {
++        let m = model.borrow();
++        let first = m.commands.iter().position(|c| *c == 0x0205_0024).unwrap();
++        let driven = m.commands.iter().rposition(|c| *c == 0x0177_0740).unwrap();
++        assert!(driven < first);
++        first
++    };
++    let mut expected = Vec::new();
++    for (speaker, words) in [
++        (0x41, [[0xc, 0x1a], [0xf, 0x42], [0x10, 0x40], [2, 0]]),
++        (0x46, [[0xc, 0x2a], [0xf, 0x46], [0x10, 0x44], [2, 0]]),
++    ] {
++        expected.extend([(5, 0x24), (4, speaker)]);
++        for [register, value] in words {
++            expected.extend([(5, 0x26), (4, register), (4, 0), (4, value), (4, 0xb020)]);
++        }
++    }
++    assert_eq!(vendor(&model, first), expected);
++}
++
++#[test]
++fn the_speakers_go_off_with_a_plug_in_and_back_on_without_it() {
++    let mut fixture = Fixture::new();
++    let model = yoga_model(false);
++    let (mut controller, _, stream) = started(&model, &mut fixture);
++    let look = |controller: &mut Host, present: bool| {
++        model
++            .borrow_mut()
++            .pin_senses
++            .insert(0x21, if present { 1 << 31 } else { 0 });
++        advance(&model, 250_000);
++        controller.follow_headphone_jack(stream);
++    };
++    // One look is not enough: a plug going in bounces.
++    look(&mut controller, true);
++    assert_eq!(pin(&model, 0x14), Some(0x40));
++    look(&mut controller, false);
++    look(&mut controller, true);
++    assert_eq!(pin(&model, 0x14), Some(0x40));
++    look(&mut controller, true);
++    assert_eq!((pin(&model, 0x14), pin(&model, 0x17)), (Some(0), Some(0)));
++    assert_eq!(pin(&model, 0x21), Some(0xc0));
++    look(&mut controller, false);
++    look(&mut controller, false);
++    assert_eq!(
++        (pin(&model, 0x14), pin(&model, 0x17)),
++        (Some(0x40), Some(0x40))
++    );
++    // Between looks nothing is asked, nor for another stream's.
++    let commands = model.borrow().commands.len();
++    controller.follow_headphone_jack(stream);
++    assert_eq!(model.borrow().commands.len(), commands);
++}
++
++#[test]
++fn a_boot_with_headphones_in_starts_with_the_speakers_off() {
++    let mut fixture = Fixture::new();
++    let model = yoga_model(true);
++    let (_controller, _, _) = started(&model, &mut fixture);
++    assert_eq!((pin(&model, 0x14), pin(&model, 0x17)), (Some(0), Some(0)));
++    assert_eq!(pin(&model, 0x21), Some(0xc0));
++    // alc225_init's jack power-up.
++    let m = model.borrow();
++    assert_eq!(m.coefficients[&(0x57, 4)], 0xab04);
++    assert_eq!(m.coefficients[&(0x20, 0x4a)], 0x23ff);
++}
++
++/// Another ALC287, this laptop's PCI subsystem's Legion among them, or this
++/// subsystem with other widgets, is written nothing and keeps its standard
++/// widgets.
++#[test]
++fn another_board_is_written_nothing() {
++    for (subsystem, bass) in [(0x17aa_38b5, 0x1c), (0x17aa_391a, 0x1c), (YOGA, 0x20)] {
++        let mut fixture = Fixture::new();
++        let model = yoga_model(false);
++        model.borrow_mut().subsystem = subsystem;
++        model.borrow_mut().parameters.insert((0x17, 0x0c), bass);
++        let mut controller = create(&model, &mut fixture, config()).unwrap();
++        let graph = controller.enumerate_codec(0).unwrap();
++        let start = model.borrow().commands.len();
++        assert_eq!(
++            controller.initialize_codec(&graph),
++            Ok(CodecSetup::Alc287(subsystem))
++        );
++        assert_eq!(model.borrow().commands[start..], [0x001f_2000]);
++        assert!(!controller.manages_yoga_codec(0));
++        assert!(controller.enable_codec_outputs(&graph).is_ok());
++        assert_eq!(model.borrow().commands.len(), start + 1);
++    }
++}
+diff -ruN base/crates/stela-driver-audio/src/hda/tests.rs audio/crates/stela-driver-audio/src/hda/tests.rs
+--- base/crates/stela-driver-audio/src/hda/tests.rs	2026-12-24 15:37:50
++++ audio/crates/stela-driver-audio/src/hda/tests.rs	2026-12-26 02:31:05
+@@ -9,6 +9,7 @@
+ mod construction_failures;
+ mod lifecycle;
+ mod realtek_owned_models;
++mod realtek_yoga;
+ mod unsolicited_models;
+ 
+ #[derive(Clone)]
+diff -ruN base/crates/stela-driver-audio/src/hda.rs audio/crates/stela-driver-audio/src/hda.rs
+--- base/crates/stela-driver-audio/src/hda.rs	2026-12-24 15:37:50
++++ audio/crates/stela-driver-audio/src/hda.rs	2026-12-26 02:30:27
+@@ -51,6 +51,7 @@
+     Alc269CommonReport, Alc269Variant, AmplifierLevel, CoefficientChange, OutputPins,
+     RealtekAlc256Report, RealtekCaptureGain, RealtekCommonReport, RealtekDualHeadphoneReport,
+     RealtekFamily, RealtekHeadphoneReport, RealtekHeadphoneRoute, RealtekOem, RealtekReport,
++    RealtekYogaReport,
+ };
+ mod routing;
+ mod setup;
+@@ -200,6 +201,7 @@
+     conexant_codecs: Vec<conexant::State>,
+     sigmatel_codecs: Vec<sigmatel::State>,
+     cirrus_codecs: Vec<cirrus::State>,
++    yoga: Option<realtek::YogaState>,
+     hdmi_ports: Vec<Option<hdmi::Port>>,
+     routing_failed: bool,
+     token: ControllerToken,
+@@ -444,6 +446,7 @@
+                 conexant_codecs: Vec::new(),
+                 sigmatel_codecs: Vec::new(),
+                 cirrus_codecs: Vec::new(),
++                yoga: None,
+                 hdmi_ports: Vec::new(),
+                 routing_failed: false,
+             };
+diff -ruN base/crates/stela-drivers/src/probe/native/hda/lifetime.rs audio/crates/stela-drivers/src/probe/native/hda/lifetime.rs
+--- base/crates/stela-drivers/src/probe/native/hda/lifetime.rs	2026-12-24 15:37:50
++++ audio/crates/stela-drivers/src/probe/native/hda/lifetime.rs	2026-12-26 02:30:27
+@@ -543,7 +543,9 @@
+     pub fn playback_status(&mut self, id: hda::StreamId) -> Result<hda::LiveStatus, Error> {
+         self.admit()?;
+         let controller = self.owner.resources().controller.as_mut().unwrap();
+-        Ok(controller.live_playback_status(id)?)
++        let status = controller.live_playback_status(id)?;
++        controller.follow_headphone_jack(id);
++        Ok(status)
+     }
+     /// PCM into a live playback stream (`Controller::write_live_playback`).
+     pub fn write_playback(&mut self, id: hda::StreamId, pcm: &[u8]) -> Result<usize, Error> {
+diff -ruN base/crates/stela-drivers/src/probe/native/hda/tests.rs audio/crates/stela-drivers/src/probe/native/hda/tests.rs
+--- base/crates/stela-drivers/src/probe/native/hda/tests.rs	2026-12-24 15:37:50
++++ audio/crates/stela-drivers/src/probe/native/hda/tests.rs	2026-12-26 02:39:42
+@@ -273,3 +273,38 @@
+          it\n"
+     );
+ }
++
++/// The Yoga 7 14AKP10's speakers and jack are one output that follows the
++/// jack, so it is opened once, by its speaker, whatever is plugged in.
++#[test]
++fn a_yogas_outputs_are_opened_as_one() {
++    let setup = CodecSetup::Yoga(hda::RealtekYogaReport {
++        common: hda::RealtekCommonReport {
++            codec_id: 0x10ec_0287,
++            revision_id: 0x10_0002,
++            subsystem_id: 0x17aa_391c,
++            coefficients: alloc::vec::Vec::new(),
++        },
++        headphone_sense: hda::PinSense {
++            raw: 1 << 31,
++            present: true,
++            impedance_code: None,
++        },
++    });
++    let pins = hda::OutputPins {
++        headphone: Some(0x21),
++        speaker: Some(0x17),
++        line: None,
++    };
++    assert_eq!(
++        output_order(pins, &setup, |_| panic!(
++            "the jack is the driver's to look at"
++        )),
++        [(OutputRole::Speaker, 0x14)]
++    );
++    // Another board's ALC287 keeps the generic choice.
++    assert_eq!(
++        output_order(pins, &CodecSetup::Alc287(0x17aa_38b5), |_| false),
++        [(OutputRole::Speaker, 0x17), (OutputRole::Headphone, 0x21)]
++    );
++}
+diff -ruN base/crates/stela-drivers/src/probe/native/hda.rs audio/crates/stela-drivers/src/probe/native/hda.rs
+--- base/crates/stela-drivers/src/probe/native/hda.rs	2026-12-24 15:37:50
++++ audio/crates/stela-drivers/src/probe/native/hda.rs	2026-12-26 02:39:42
+@@ -150,6 +150,10 @@
+         ),
+         _ => (pins.speaker, pins.headphone),
+     };
++    if let CodecSetup::Yoga(_) = setup {
++        // The speakers and the jack are one output that follows the jack.
++        return alloc::vec![(OutputRole::Speaker, hda::RealtekYogaReport::SPEAKER_PIN)];
++    }
+     let mut order = Vec::new();
+     let in_use = headphone.is_some_and(|pin| match setup {
+         CodecSetup::Alc256(report) => report.headphone_sense.is_some_and(|sense| sense.present),

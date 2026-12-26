@@ -1,0 +1,670 @@
+--- a/crates/stela-driver-audio/src/hda.rs	2026-12-26 02:50:47
++++ b/crates/stela-driver-audio/src/hda.rs	2026-12-26 02:54:46
+@@ -51,7 +51,7 @@
+     Alc269CommonReport, Alc269Variant, AmplifierLevel, CoefficientChange, OutputPins,
+     RealtekAlc256Report, RealtekCaptureGain, RealtekCommonReport, RealtekDualHeadphoneReport,
+     RealtekFamily, RealtekHeadphoneReport, RealtekHeadphoneRoute, RealtekOem, RealtekReport,
+-    RealtekYogaReport,
++    RealtekYogaReport, YogaFailure, YogaStep,
+ };
+ mod routing;
+ mod setup;
+@@ -202,6 +202,7 @@
+     sigmatel_codecs: Vec<sigmatel::State>,
+     cirrus_codecs: Vec<cirrus::State>,
+     yoga: Option<realtek::YogaState>,
++    yoga_fallback: realtek::YogaFallback,
+     hdmi_ports: Vec<Option<hdmi::Port>>,
+     routing_failed: bool,
+     token: ControllerToken,
+@@ -447,6 +448,7 @@
+                 sigmatel_codecs: Vec::new(),
+                 cirrus_codecs: Vec::new(),
+                 yoga: None,
++                yoga_fallback: realtek::YogaFallback::default(),
+                 hdmi_ports: Vec::new(),
+                 routing_failed: false,
+             };
+--- a/crates/stela-driver-audio/src/hda/realtek.rs	2026-12-26 02:50:47
++++ b/crates/stela-driver-audio/src/hda/realtek.rs	2026-12-26 03:04:06
+@@ -26,8 +26,8 @@
+ mod dual_headphone;
+ mod yoga;
+ pub use dual_headphone::{RealtekDualHeadphoneReport, RealtekHeadphoneRoute};
+-pub use yoga::RealtekYogaReport;
+-pub(super) use yoga::State as YogaState;
++pub(super) use yoga::{Fallback as YogaFallback, State as YogaState};
++pub use yoga::{RealtekYogaReport, YogaFailure, YogaStep};
+ 
+ const PROCESSING: u8 = 0x20;
+ const GET_PARAMETER: u16 = 0xf00;
+--- a/crates/stela-driver-audio/src/hda/routing.rs	2026-12-26 02:50:47
++++ b/crates/stela-driver-audio/src/hda/routing.rs	2026-12-26 02:54:46
+@@ -11,7 +11,7 @@
+ use super::super::{Direction, Error, Phase};
+ use super::{
+     CodecGraph, Controller, ControllerToken, FunctionGroup, Registers, StreamId, Verb, Widget,
+-    WidgetKind,
++    WidgetKind, YogaStep,
+ };
+ use crate::Timer;
+ use alloc::vec::Vec;
+@@ -640,7 +640,8 @@
+             {
+                 return Err(Error::UnsupportedTopology);
+             }
+-            return self.configure_yoga_outputs(graph, id);
++            let result = self.configure_yoga_outputs(graph, id);
++            return self.note_yoga(graph.address, YogaStep::Outputs, result);
+         }
+         if self.manages_sigmatel_codec(graph.address) {
+             return self.configure_sigmatel_route(graph, route, id, channel, options);
+@@ -670,8 +671,13 @@
+         policy: RoutePolicy,
+     ) -> Result<(), Error> {
+         self.minimum_guard()?;
+-        let plan =
++        let mut plan =
+             self.preflight_analog_route_policy(graph, route, id, channel, options, policy)?;
++        for amp in plan.amplifiers.iter_mut().filter(|amp| amp.output) {
++            if let Some(limit) = self.dropped_yoga_gain(route.codec, amp.node) {
++                amp.gain = amp.gain.min(limit);
++            }
++        }
+         let result = (|| {
+             for node in plan.power {
+                 self.power_d0(route.codec, node)?;
+--- a/crates/stela-driver-audio/src/hda/setup.rs	2026-12-26 02:50:47
++++ b/crates/stela-driver-audio/src/hda/setup.rs	2026-12-26 02:54:46
+@@ -4,7 +4,7 @@
+ use super::{
+     Alc269CommonReport, CirrusReport, CodecGraph, ConexantHeadsetInitialization, ConexantReport,
+     Controller, RealtekAlc256Report, RealtekReport, RealtekYogaReport, Registers, SigmatelReport,
+-    cirrus, conexant, realtek, sigmatel,
++    YogaFailure, YogaStep, cirrus, conexant, realtek, sigmatel,
+ };
+ use crate::{Error, Timer};
+ 
+@@ -19,6 +19,9 @@
+     /// The Lenovo Yoga 7 14AKP10's ALC287, whose speakers and jack are one
+     /// output that follows the jack itself.
+     Yoga(RealtekYogaReport),
++    /// The same board once a step of that profile failed: its standard
++    /// widgets, the bass speaker pin alone, for the rest of the boot.
++    YogaFallback(YogaFailure),
+     /// An ALC287 of a board without a profile here, by its codec subsystem;
+     /// otherwise as [`Self::Standard`].
+     Alc287(u32),
+@@ -110,6 +113,7 @@
+                 )?;
+                 kept(f, &report.common)
+             }
++            Self::YogaFallback(failure) => write!(f, "{failure}"),
+             Self::Alc287(subsystem) => write!(
+                 f,
+                 "standard widgets, ALC287 codec subsystem {:04x}:{:04x} without a board profile",
+@@ -137,9 +141,13 @@
+         } else if id == 0x10ec_0256 {
+             self.initialize_realtek_alc256(graph)
+                 .map(CodecSetup::Alc256)
++        } else if let Some(failure) = self.dropped_yoga(graph) {
++            Ok(CodecSetup::YogaFallback(failure))
+         } else if let Some((subsystem, yoga)) = self.alc287_board(graph) {
+             if yoga {
+-                self.initialize_yoga_codec(graph).map(CodecSetup::Yoga)
++                let result = self.initialize_yoga_codec(graph);
++                self.note_yoga(graph.address, YogaStep::Setup, result)
++                    .map(CodecSetup::Yoga)
+             } else {
+                 Ok(CodecSetup::Alc287(subsystem))
+             }
+@@ -175,7 +183,8 @@
+     pub fn enable_codec_outputs(&mut self, graph: &CodecGraph) -> Result<(), Error> {
+         self.minimum_guard()?;
+         if self.manages_yoga_codec(graph.address) {
+-            self.enable_yoga_amplifiers(graph.address)?;
++            let result = self.enable_yoga_amplifiers(graph.address);
++            self.note_yoga(graph.address, YogaStep::Amplifiers, result)?;
+         }
+         if self.manages_conexant_codec(graph.address) {
+             self.set_conexant_outputs_enabled(graph, true)?;
+--- a/crates/stela-driver-audio/src/hda/realtek/yoga.rs	2026-12-26 02:50:47
++++ b/crates/stela-driver-audio/src/hda/realtek/yoga.rs	2026-12-26 03:01:07
+@@ -16,9 +16,15 @@
+ //! `preferred_pairs` and multi-output PCM do. The speakers' pin controls go
+ //! to 0 while something is in the jack, as `do_automute` does.
+ //!
+-//! The converters are set below Linux's 0 dB, to the gains this laptop was
+-//! heard playing well at under macOS 26 with VoodooHDA (its codec dump of
+-//! 2026-12-12): the guest's own volume starts at full.
++//! The converters are set below Linux's 0 dB, as the guest's own volume
++//! starts at full, to the gains in this laptop's codec dump of 2026-12-12
++//! under macOS 26 with VoodooHDA. That was heard playing through 0x17
++//! (converter 2) and 0x21 (converter 3) only: 0x14 was off there, so the
++//! dump is no evidence for its level, which has the bass pin's gain here
++//! because the two share converter 2.
++//!
++//! A step that fails drops the profile for the boot, once: see
++//! [`Controller::drop_yoga_profile`].
+ use super::{CoefficientChange, RealtekCommonReport, headphone::DepopControl};
+ use crate::{
+     Direction, Error, Timer,
+@@ -42,7 +48,7 @@
+ ];
+ /// The converters' amplifiers: 0x57 steps of 0.75 dB up to 0 dB.
+ const CONVERTER_AMPLIFIER: u32 = 0x0002_5757;
+-/// -15.75 dB and -5.25 dB.
++/// -15.75 dB and -5.25 dB, as that dump had them for 0x17 and 0x21.
+ const SPEAKER_GAIN: u8 = 0x42;
+ const HEADPHONE_GAIN: u8 = 0x50;
+ /// A pin's output amplifier: a mute and no gain.
+@@ -100,8 +106,55 @@
+     /// The pin the output is named by; the bass pin and the jack go with it.
+     pub const SPEAKER_PIN: u8 = SPEAKER_BAR;
+     pub const HEADPHONE_PIN: u8 = HEADPHONE;
++    /// The one pin the board plays without the profile.
++    pub const BASS_PIN: u8 = BASS;
+ }
+ 
++/// The steps of the profile, any of which can fail.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum YogaStep {
++    /// The codec's own initialization, as it binds.
++    Setup,
++    /// The converters, pins and pin amplifiers put on the stream.
++    Outputs,
++    /// The speaker amplifiers' commands.
++    Amplifiers,
++}
++
++/// The step that failed, for the log.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct YogaFailure {
++    pub step: YogaStep,
++    pub error: Error,
++    /// The codec's address.
++    pub codec: u8,
++}
++
++impl core::fmt::Display for YogaFailure {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(
++            f,
++            "the Yoga 7 14AKP10 sound set-up failed at {} ({:?}); the older path is used, speaker \
++             pin 0x17 alone",
++            match self.step {
++                YogaStep::Setup => "the codec initialization",
++                YogaStep::Outputs => "the speaker and headphone routing",
++                YogaStep::Amplifiers => "the speaker amplifier commands",
++            },
++            self.error
++        )
++    }
++}
++
++/// Kept across controller resets, unlike [`State`].
++#[derive(Clone, Copy, Debug, Default)]
++pub(in crate::hda) struct Fallback {
++    /// The first step that failed.
++    failed: Option<YogaFailure>,
++    /// The profile was given up for it; never cleared.
++    dropped: bool,
++}
++
+ /// The bound codec, for the controller's generation.
+ #[derive(Clone, Copy, Debug)]
+ pub(in crate::hda) struct State {
+@@ -159,8 +212,115 @@
+         let verb = Verb::short(graph.address, 1, 0xf20, 0).ok()?;
+         let subsystem = self.verb(verb).ok()?;
+         Some((subsystem, subsystem == SUBSYSTEM && topology(graph)))
++    }
++
++    /// Keep the first step of the profile that failed.
++    pub(in crate::hda) fn note_yoga<V>(
++        &mut self,
++        codec: u8,
++        step: YogaStep,
++        result: Result<V, Error>,
++    ) -> Result<V, Error> {
++        if let Err(error) = result {
++            self.yoga_fallback
++                .failed
++                .get_or_insert(YogaFailure { step, error, codec });
++        }
++        result
++    }
++
++    /// Why this codec, a Yoga's, is on its standard widgets.
++    pub(in crate::hda) fn dropped_yoga(&self, graph: &CodecGraph) -> Option<YogaFailure> {
++        self.yoga_fallback.failed.filter(|failure| {
++            self.yoga_fallback.dropped
++                && graph.vendor_id == ALC287
++                && failure.codec == graph.address
++        })
+     }
+ 
++    /// The most a converter of that codec is given by a standard route.
++    pub(in crate::hda) fn dropped_yoga_gain(&self, codec: u8, node: u8) -> Option<u8> {
++        self.yoga_fallback
++            .failed
++            .filter(|failure| self.yoga_fallback.dropped && failure.codec == codec)?;
++        match node {
++            SPEAKER_CONVERTER => Some(SPEAKER_GAIN),
++            HEADPHONE_CONVERTER => Some(HEADPHONE_GAIN),
++            _ => None,
++        }
++    }
++
++    /// Mute every output pin and turn its driver off, each as far as the
++    /// codec takes it: whether every pin is silent by one or the other.
++    fn silence_yoga(&mut self, codec: u8) -> bool {
++        let mut silent = true;
++        for (pin, _) in OUTPUTS {
++            let muted = self.yoga_amplifier(codec, pin, 0x80).is_ok();
++            let off = self.route_control(codec, pin, 0x707, 0xf07, 0).is_ok();
++            silent &= muted || off;
++        }
++        silent
++    }
++
++    /// After a step of the Yoga's profile failed, give the profile up for the
++    /// boot: silence its outputs, reset the controller and its codecs
++    /// ([`Self::reinitialize`]), silence them again before anything is routed
++    /// and return the codecs, enumerated once anew. The caller sets those up
++    /// and starts an output as for any codec; this one now has its standard
++    /// widgets ([`super::super::CodecSetup::YogaFallback`]) with its gains
++    /// still limited.
++    ///
++    /// `Ok(None)`, with nothing touched, unless a step failed, and on every
++    /// call after the first. An error where the codec no longer answers or
++    /// cannot be silenced: there is no output then and no other attempt.
++    pub fn drop_yoga_profile(&mut self) -> Result<Option<(YogaFailure, Vec<CodecGraph>)>, Error> {
++        let Some(failure) = self.yoga_fallback.failed else {
++            return Ok(None);
++        };
++        if self.yoga_fallback.dropped {
++            return Ok(None);
++        }
++        self.yoga_fallback.dropped = true;
++        self.minimum_guard()?;
++        // With the command transport itself lost only the reset is left.
++        if !self.command_poisoned {
++            // Twice: a first lost answer can also be the rings' (the next is
++            // asked without them).
++            let vendor = Verb::short(failure.codec, 0, 0xf00, 0)?;
++            if !(0..2).any(|_| self.verb(vendor) == Ok(ALC287)) {
++                return Err(failure.error);
++            }
++            self.silence_yoga(failure.codec);
++        }
++        self.reinitialize()?;
++        let mut graphs = Vec::new();
++        for address in 0..15 {
++            if self.codec_mask & (1 << address) == 0 {
++                continue;
++            }
++            match self.enumerate_codec(address) {
++                Ok(graph) => graphs.push(graph),
++                Err(error) if address == failure.codec || self.command_poisoned => {
++                    return Err(error);
++                }
++                Err(_) => {}
++            }
++        }
++        if !graphs
++            .iter()
++            .any(|graph| graph.address == failure.codec && graph.vendor_id == ALC287)
++        {
++            return Err(Error::CodecAbsent);
++        }
++        // The link reset need not have reset the codec's own controls.
++        if !self.silence_yoga(failure.codec) {
++            self.routing_failed = true;
++            return Err(Error::RouteRejected);
++        }
++        self.discovery_ready = true;
++        Ok(Some((failure, graphs)))
++    }
++
+     pub(in crate::hda) fn manages_yoga_codec(&self, codec: u8) -> bool {
+         self.yoga.is_some_and(|state| state.codec == codec)
+     }
+--- a/crates/stela-driver-audio/src/hda/tests/realtek_yoga.rs	2026-12-26 02:50:47
++++ b/crates/stela-driver-audio/src/hda/tests/realtek_yoga.rs	2026-12-26 02:54:47
+@@ -237,4 +237,199 @@
+         assert!(controller.enable_codec_outputs(&graph).is_ok());
+         assert_eq!(model.borrow().commands.len(), start + 1);
+     }
++}
++
++/// What the driver's owner does with a boot: set up, start an output, and
++/// where a step failed give the profile up and start anew. The failure and
++/// the codec setup of the second start with it.
++fn boot(
++    model: &Rc<RefCell<Model>>,
++    fixture: &mut Fixture,
++) -> (Host, Result<Option<YogaFailure>, Error>) {
++    // As an AMD controller has it: a stream needs a discovery first.
++    let mut controller = create(model, fixture, retry_config(60)).unwrap();
++    let graph = controller.discover_codecs().unwrap().codecs.remove(0);
++    let first = play(&mut controller, fixture, &graph);
++    if first.is_ok() {
++        return (controller, Ok(None));
++    }
++    let result = controller.drop_yoga_profile().and_then(|dropped| {
++        let (failure, graphs) = dropped.expect("a step failed");
++        assert_silent(model);
++        play(&mut controller, fixture, &graphs[0]).map(|()| Some(failure))
++    });
++    (controller, result)
++}
++
++fn play(controller: &mut Host, fixture: &mut Fixture, graph: &CodecGraph) -> Result<(), Error> {
++    let pin = match controller.initialize_codec(graph)? {
++        CodecSetup::Yoga(_) => 0x14,
++        CodecSetup::YogaFallback(_) => 0x17,
++        other => panic!("{other}"),
++    };
++    let stream = controller.allocate_stream(
++        Direction::Playback,
++        stereo(),
++        128,
++        8,
++        &mut fixture.allocator,
++    )?;
++    let route = graph.analog_route(Direction::Playback, pin, 2)?;
++    let options = PinOptions::Playback {
++        headphone: false,
++        eapd: (pin == 0x14).then_some(true),
++    };
++    controller.configure_analog_route(graph, &route, stream, 0, options)?;
++    controller.enable_codec_outputs(graph)?;
++    controller.start_live_playback(stream)
+ }
++
++fn assert_silent(model: &Rc<RefCell<Model>>) {
++    let m = model.borrow();
++    for node in [0x14, 0x17, 0x21] {
++        assert_eq!(m.route_controls[&(node, 0xf07)], 0, "{node:#x}");
++        for channel in [0, 1] {
++            assert_eq!(m.amplifiers[&(node, true, 0, channel)], 0x80, "{node:#x}");
++        }
++    }
++}
++
++/// Each step failing, before and after it switched something on, leaves the
++/// one older path playing within the same gain, and is not tried again.
++#[test]
++fn a_failed_step_falls_back_once_and_plays() {
++    type Fault = fn(&mut Model);
++    let faults: [(YogaStep, Fault); 4] = [
++        // The jack pin's power-up is never answered.
++        (YogaStep::Setup, |m| {
++            m.drop_reply_command = Some(0x0217_0500)
++        }),
++        // The jack's converter cannot be selected.
++        (YogaStep::Outputs, |m| {
++            m.reject_route_control = Some(0xf01);
++            m.reject_route_node = Some(0x21);
++        }),
++        // The last unmute is lost, the speakers' already done.
++        (YogaStep::Outputs, |m| {
++            m.drop_reply_command = Some(0x0213_b000);
++        }),
++        // The second amplifier's name is lost, the first already on.
++        (YogaStep::Amplifiers, |m| {
++            m.drop_reply_command = Some(0x0204_0046);
++        }),
++    ];
++    for (step, fault) in faults {
++        let mut fixture = Fixture::new();
++        let model = yoga_model(false);
++        fault(&mut model.borrow_mut());
++        let (mut controller, result) = boot(&model, &mut fixture);
++        let failure = result.unwrap().unwrap();
++        assert_eq!(failure.step, step);
++        assert_eq!(model.borrow().link_initializations, 2, "{step:?}");
++        {
++            let m = model.borrow();
++            assert_eq!(m.route_controls[&(0x17, 0xf07)], 0x40);
++            assert_eq!(m.route_controls[&(0x17, 0xf01)], 0);
++            for (node, gain) in [(2, 0x42), (0x17, 0), (0x14, 0x80), (0x21, 0x80)] {
++                for channel in [0, 1] {
++                    assert_eq!(m.amplifiers[&(node, true, 0, channel)], gain, "{node:#x}");
++                }
++            }
++            assert_eq!(m.route_controls[&(0x14, 0xf07)], 0);
++            assert_eq!(m.route_controls[&(0x21, 0xf07)], 0);
++            // Converter 2 was at no time above its limit.
++            assert!(
++                m.commands
++                    .iter()
++                    .filter(|c| (*c >> 16) & 0xfff == 0x023)
++                    .all(|c| c & 0x7f <= 0x42)
++            );
++        }
++        let commands = model.borrow().commands.len();
++        assert!(matches!(controller.drop_yoga_profile(), Ok(None)));
++        assert_eq!(model.borrow().commands.len(), commands);
++    }
++}
++
++/// A codec that stops answering is asked twice more and then left, without
++/// a reset; one that is gone after the reset is not looked for again.
++#[test]
++fn a_dead_codec_does_not_loop() {
++    let mut fixture = Fixture::new();
++    let model = yoga_model(false);
++    let mut controller = create(&model, &mut fixture, retry_config(60)).unwrap();
++    let graph = controller.discover_codecs().unwrap().codecs.remove(0);
++    controller.initialize_codec(&graph).unwrap();
++    model.borrow_mut().drop_reply = true;
++    let stream = controller
++        .allocate_stream(
++            Direction::Playback,
++            stereo(),
++            128,
++            8,
++            &mut fixture.allocator,
++        )
++        .unwrap();
++    let route = graph.analog_route(Direction::Playback, 0x14, 2).unwrap();
++    let options = PinOptions::Playback {
++        headphone: false,
++        eapd: Some(true),
++    };
++    let lost = Error::Timeout(Phase::Verb);
++    assert_eq!(
++        controller.configure_analog_route(&graph, &route, stream, 0, options),
++        Err(lost)
++    );
++    let commands = model.borrow().commands.len();
++    assert!(matches!(controller.drop_yoga_profile(), Err(error) if error == lost));
++    assert_eq!(model.borrow().commands.len(), commands + 2);
++    assert!(matches!(controller.drop_yoga_profile(), Ok(None)));
++    assert_eq!(model.borrow().commands.len(), commands + 2);
++    assert_eq!(model.borrow().link_initializations, 1);
++
++    // Gone from the link once it is reset.
++    let mut fixture = Fixture::new();
++    let model = yoga_model(false);
++    model.borrow_mut().drop_reply_command = Some(0x0217_0500);
++    let mut controller = create(&model, &mut fixture, retry_config(60)).unwrap();
++    let graph = controller.discover_codecs().unwrap().codecs.remove(0);
++    assert!(controller.initialize_codec(&graph).is_err());
++    model.borrow_mut().advertised_codecs = 0;
++    assert!(matches!(
++        controller.drop_yoga_profile(),
++        Err(Error::CodecAbsent)
++    ));
++    assert!(matches!(controller.drop_yoga_profile(), Ok(None)));
++    assert_eq!(model.borrow().link_initializations, 2);
++}
++
++/// The limit is the dropped profile's alone: another board's ALC287 has its
++/// converter at 0 dB as before.
++#[test]
++fn another_boards_gain_is_not_limited() {
++    let mut fixture = Fixture::new();
++    let model = yoga_model(false);
++    model.borrow_mut().subsystem = 0x17aa_38b5;
++    let mut controller = create(&model, &mut fixture, config()).unwrap();
++    let graph = controller.enumerate_codec(0).unwrap();
++    controller.initialize_codec(&graph).unwrap();
++    let stream = controller
++        .allocate_stream(
++            Direction::Playback,
++            stereo(),
++            128,
++            8,
++            &mut fixture.allocator,
++        )
++        .unwrap();
++    let route = graph.analog_route(Direction::Playback, 0x17, 2).unwrap();
++    let options = PinOptions::Playback {
++        headphone: false,
++        eapd: None,
++    };
++    controller
++        .configure_analog_route(&graph, &route, stream, 0, options)
++        .unwrap();
++    assert_eq!(model.borrow().amplifiers[&(2, true, 0, 0)], 0x57);
++    assert!(matches!(controller.drop_yoga_profile(), Ok(None)));
++}
+--- a/crates/stela-drivers/src/probe/native/hda.rs	2026-12-26 02:50:47
++++ b/crates/stela-drivers/src/probe/native/hda.rs	2026-12-26 02:54:46
+@@ -64,6 +64,10 @@
+     /// The DSP class an Intel controller was found in, which runs as plain
+     /// HD Audio ([`hda::pci::DSP_CLASSES`]); `None` in the HD Audio class.
+     pub dsp_class: Option<[u8; 3]>,
++    /// The step of the Yoga 7 14AKP10's profile that failed as its output
++    /// was started, which then took the older path
++    /// (`Controller::drop_yoga_profile`), for the log.
++    pub yoga_fallback: Option<hda::YogaFailure>,
+ }
+ 
+ /// The line of a controller found in a DSP class: it runs as plain HD
+@@ -154,6 +158,9 @@
+         // The speakers and the jack are one output that follows the jack.
+         return alloc::vec![(OutputRole::Speaker, hda::RealtekYogaReport::SPEAKER_PIN)];
+     }
++    if let CodecSetup::YogaFallback(_) = setup {
++        return alloc::vec![(OutputRole::Speaker, hda::RealtekYogaReport::BASS_PIN)];
++    }
+     let mut order = Vec::new();
+     let in_use = headphone.is_some_and(|pin| match setup {
+         CodecSetup::Alc256(report) => report.headphone_sense.is_some_and(|sense| sense.present),
+@@ -224,7 +231,22 @@
+     /// the pin's output (and headphone amplifier) on, EAPD on where the pin
+     /// has it, by the codec's own switch where it has one. The ring starts
+     /// silent.
++    ///
++    /// Where a step of the Yoga 7 14AKP10's profile fails, once in a boot,
++    /// the codecs are set up anew without it and the output tried again.
+     pub fn start_output(&mut self) -> Result<Output, OutputError> {
++        let first = self.try_output();
++        if matches!(first, Err(OutputError::Driver { .. }))
++            && let Some((failure, codecs)) = self.owner.drop_yoga_profile()
++        {
++            self.yoga_fallback = Some(failure);
++            self.codecs = codecs;
++            return self.try_output();
++        }
++        first
++    }
++
++    fn try_output(&mut self) -> Result<Output, OutputError> {
+         for index in 0..self.codecs.len() {
+             let Ok(setup) = &self.codecs[index].setup else {
+                 continue;
+@@ -440,6 +462,7 @@
+         discovery_error: discovery.discovery_error,
+         control_readbacks: discovery.control_readbacks,
+         dsp_class,
++        yoga_fallback: None,
+     })
+ }
+ 
+--- a/crates/stela-drivers/src/probe/native/hda/lifetime.rs	2026-12-26 02:50:47
++++ b/crates/stela-drivers/src/probe/native/hda/lifetime.rs	2026-12-26 02:54:47
+@@ -474,6 +474,12 @@
+                     ));
+                 }
+                 codecs.push(Codec { graph, setup });
++            }
++            if let Some((_, fresh)) = Self::without_yoga_profile(controller) {
++                codecs = fresh;
++            }
++            if let Some(error) = controller.first_effect_error() {
++                return Err(Error::Controller(error));
+             }
+             let control_readbacks = self
+                 .owner
+@@ -501,6 +507,25 @@
+             }
+         }
+     }
++    /// The codecs set up anew once a step of the Yoga 7 14AKP10's profile
++    /// failed (`Controller::drop_yoga_profile`); `None` leaves things as they
++    /// are, on every later call too.
++    fn without_yoga_profile(controller: &mut Core<R, T>) -> Option<(hda::YogaFailure, Vec<Codec>)> {
++        let (failure, graphs) = controller.drop_yoga_profile().ok()??;
++        let codecs = graphs
++            .into_iter()
++            .map(|graph| Codec {
++                setup: controller.initialize_codec(&graph),
++                graph,
++            })
++            .collect();
++        Some((failure, codecs))
++    }
++    /// The same after an output that did not start.
++    pub fn drop_yoga_profile(&mut self) -> Option<(hda::YogaFailure, Vec<Codec>)> {
++        self.admit().ok()?;
++        Self::without_yoga_profile(self.owner.resources().controller.as_mut().unwrap())
++    }
+     /// Allocate a playback stream of `format` (`periods` of `period` bytes)
+     /// from this owner's DMA, program `route` to it, turn on the outputs its
+     /// codec switches apart from a route (`Controller::enable_codec_outputs`)
+--- a/crates/stela-drivers/src/probe/native/hda/tests.rs	2026-12-26 02:50:47
++++ b/crates/stela-drivers/src/probe/native/hda/tests.rs	2026-12-26 03:01:07
+@@ -302,6 +302,23 @@
+         )),
+         [(OutputRole::Speaker, 0x14)]
+     );
++    // Its profile dropped, the bass pin alone, one time.
++    let failure = hda::YogaFailure {
++        step: hda::YogaStep::Outputs,
++        error: audio::Error::RouteRejected,
++        codec: 0,
++    };
++    assert_eq!(
++        output_order(pins, &CodecSetup::YogaFallback(failure), |_| panic!(
++            "the jack plays nothing on this path"
++        )),
++        [(OutputRole::Speaker, 0x17)]
++    );
++    assert_eq!(
++        alloc::format!("{failure}"),
++        "the Yoga 7 14AKP10 sound set-up failed at the speaker and headphone routing \
++         (RouteRejected); the older path is used, speaker pin 0x17 alone"
++    );
+     // Another board's ALC287 keeps the generic choice.
+     assert_eq!(
+         output_order(pins, &CodecSetup::Alc287(0x17aa_38b5), |_| false),
+--- a/crates/stela-boot/src/engine/audio.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine/audio.rs	2026-12-26 02:54:46
+@@ -53,7 +53,11 @@
+     let mut why = guest_audio::no_output(hosts.len());
+     for index in 0..hosts.len() {
+         let host = &mut hosts[index];
+-        match host.start_output() {
++        let started = host.start_output();
++        if let Some(failure) = &host.yoga_fallback {
++            output::arguments(format_args!("HOST HD AUDIO {}: {failure}\n", host.location));
++        }
++        match started {
+             Ok(started) => {
+                 output::arguments(format_args!(
+                     "HOST HD AUDIO {} output: codec {} {:08x} {} pin {:#04x} converter {:#04x} \

@@ -1,0 +1,3992 @@
+--- a/crates/stela-boot/src/engine/camera.rs	1969-12-31 18:00:00
++++ b/crates/stela-boot/src/engine/camera.rs	2026-12-26 03:43:48
+@@ -0,0 +1,149 @@
++//! The laptop's built-in camera lent to the guest (`--camera`,
++//! `stela_drivers::usb::camera`): the host's end, claimed when the
++//! controllers start and served with them, and the exchange with the
++//! guest's end on its USB hub (`stela_soc::usb::camera`). The two meet under
++//! the devices' lock, which moves packets only; the controller is reached
++//! outside it, in the loader's root. The log says when the camera starts and
++//! stops, and counts packets; it never holds a picture.
++use super::{host, parallel, storage::RestoreRoot};
++use crate::output;
++use stela_drivers::{
++    bus::dma::RegionAllocator,
++    usb::{
++        camera::{Camera, Counters, ENABLED, describe},
++        xhci,
++    },
++};
++use stela_soc::usb::camera::Camera as Guest;
++
++/// The least time between two exchanges: four microframes.
++const TURN_US: u64 = 500;
++/// How long a stop waits for the host drivers' lock.
++const STOP_US: u64 = 2_000_000;
++
++pub(super) struct HostCamera {
++    camera: Camera,
++    turned: u64,
++    streaming: bool,
++    plugged: Option<u64>,
++    started: Counters,
++}
++
++impl HostCamera {
++    /// Claim the camera on `hosts`, in the loader's root.
++    pub(super) fn claim(hosts: &mut [xhci::Host]) -> Option<Self> {
++        if !ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
++            return None;
++        }
++        let camera = match Camera::claim(hosts) {
++            Some(Ok(camera)) => camera,
++            Some(Err(error)) => {
++                output::arguments(format_args!("CAMERA not started: {error}\n"));
++                return None;
++            }
++            None => {
++                output::arguments(format_args!(
++                    "CAMERA not found: is its privacy switch on, or its port off?\n"
++                ));
++                return None;
++            }
++        };
++        output::arguments(format_args!("CAMERA {} for macOS\n", describe(&camera)));
++        Some(Self {
++            plugged: camera.plugged(),
++            camera,
++            turned: 0,
++            streaming: false,
++            started: Counters::default(),
++        })
++    }
++
++    /// The guest's end, to be cabled to its hub.
++    pub(super) fn guest(&self) -> Option<Guest> {
++        Some(Guest::new(self.camera.device(), self.camera.plugged()?))
++    }
++
++    /// One turn, at most every [`TURN_US`].
++    pub(super) fn serve(
++        &mut self,
++        hosts: &mut [xhci::Host],
++        dma: &mut RegionAllocator,
++        root: u64,
++        devices: &parallel::Board,
++    ) {
++        let now = host::fresh_counter() / (host::COUNTER_HZ / 1_000_000);
++        if now.wrapping_sub(self.turned) < TURN_US {
++            return;
++        }
++        self.turned = now;
++        let camera = &mut self.camera;
++        let cabled = devices.with(|devices| {
++            devices
++                .usb_camera()
++                .map(|guest| guest.exchange(camera, now))
++                .is_some()
++        });
++        if !cabled || !camera.due(now) {
++            return;
++        }
++        {
++            // SAFETY: as for the controllers' polls (`usb::HostUsb::poll`).
++            let Some(_root) = (unsafe { RestoreRoot::try_enter(root) }) else {
++                return;
++            };
++            camera.service(hosts, now, dma);
++        }
++        if camera.has_output() {
++            devices.serve(|devices| {
++                if let Some(guest) = devices.usb_camera() {
++                    guest.exchange(camera, now);
++                }
++            });
++        }
++        self.log();
++    }
++
++    fn log(&mut self) {
++        let counters = self.camera.counters();
++        let streaming = self.camera.streaming();
++        if streaming != self.streaming {
++            self.streaming = streaming;
++            if streaming {
++                self.started = counters;
++                output::arguments(format_args!("CAMERA stream started\n"));
++            } else {
++                output::arguments(format_args!(
++                    "CAMERA stream stopped: packets={} lost={} overruns={}\n",
++                    counters.packets - self.started.packets,
++                    counters.lost - self.started.lost,
++                    counters.overruns - self.started.overruns,
++                ));
++            }
++        }
++        let plugged = self.camera.plugged();
++        if plugged != self.plugged {
++            self.plugged = plugged;
++            output::arguments(format_args!(
++                "CAMERA {}: recoveries={}\n",
++                if plugged.is_some() {
++                    "plugged in again"
++                } else {
++                    "gone"
++                },
++                counters.recoveries
++            ));
++        }
++    }
++
++    /// Put the camera out before the PC restarts or turns off.
++    pub(super) fn stop(&mut self, dma: &mut RegionAllocator, root: u64) {
++        // SAFETY: as in `serve`; the caller stops the guest for good.
++        let stopped = match unsafe { RestoreRoot::enter_within(root, STOP_US) } {
++            Some(_root) => self.camera.stop(dma),
++            None => false,
++        };
++        if !stopped {
++            output::arguments(format_args!("CAMERA could not be stopped\n"));
++        }
++    }
++}
+--- a/crates/stela-boot/src/engine/service.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine/service.rs	2026-12-26 03:15:18
+@@ -214,6 +214,9 @@
+     /// Store what the guest committed since the last service, the caller
+     /// waiting: at the stop, before the PC restarts or turns off.
+     pub(super) fn stop(&mut self, before: &str) {
++        if let Some(usb) = self.usb.as_mut() {
++            usb.stop_camera();
++        }
+         if let Some(nor) = self.nor.as_mut() {
+             let repair = super::bundle_repair::change_pending();
+             let (mut dirty, anchor, image) = self.devices.with(|devices| {
+@@ -530,6 +533,11 @@
+         // most every few milliseconds, outside the parts' order.
+         if let Some(audio) = audio.as_mut() {
+             audio.serve(devices, stamp);
++        }
++        // Nor does the camera keep to it: it leaves its turn when the host
++        // drivers are taken.
++        if let Some(usb) = usb.as_mut() {
++            usb.serve_camera(devices);
+         }
+         if due(NOR, true, &mut turn) {
+             let mut drivers = String::new();
+--- a/crates/stela-boot/src/engine/start.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine/start.rs	2026-12-26 03:15:18
+@@ -417,6 +417,11 @@
+         stela_drivers::bluetooth::intel::rom::ENABLED
+             .store(true, core::sync::atomic::Ordering::Relaxed);
+     }
++    // The built-in camera is any other USB device's equal, left unused,
++    // unless asked for.
++    if options.camera {
++        stela_drivers::usb::camera::ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
++    }
+     // Nor does the Wi-Fi of a Wireless-AC 3165 start unasked.
+     stela_drivers::net::wifi::intel::gen1::enable(options.intel_wifi_7000);
+     // A profile names the code holding the heap's blocks past the size
+@@ -1423,6 +1428,7 @@
+             guest_trackpad: options
+                 .guest_trackpad()
+                 .and_then(|kind| Some(host_input.as_mut()?.trackpad(kind))),
++            guest_camera: host_usb.as_ref().and_then(usb::HostUsb::guest_camera),
+         },
+         board.as_ref(),
+         &core_locks,
+@@ -2047,6 +2053,7 @@
+     guest_mac: Option<stela_drivers::net::Mac>,
+     guest_bluetooth: Option<stela_soc::machine::UsbBluetooth>,
+     guest_trackpad: Option<stela_soc::usb::trackpad::Config>,
++    guest_camera: Option<stela_soc::usb::camera::Camera>,
+ }
+ 
+ /// The placed devices, the USB port a restore drives, and whether guest
+@@ -2188,6 +2195,7 @@
+                 system_control: options.lid_sleep,
+                 trackpad: placement.guest_trackpad,
+                 audio: options.audio,
++                camera: placement.guest_camera,
+             },
+             scanout,
+             firmware: &firmware,
+--- a/crates/stela-boot/src/engine/usb.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine/usb.rs	2026-12-26 03:43:48
+@@ -175,6 +175,8 @@
+     /// The storage interfaces probe configured, whose disks the mount
+     /// opened: their class owners outlive `open`.
+     _storage: Vec<UsbStorage>,
++    /// The built-in camera lent to the guest (`--camera`).
++    camera: Option<super::camera::HostCamera>,
+     /// The timed poll's timer: a poll put off stays due ([`PollTimer`]).
+     timer: PollTimer,
+     /// Where the last poll's time went ([`Self::split`]).
+@@ -197,7 +199,9 @@
+         for host in &mut hosts {
+             host.keep_storage(&storage);
+         }
++        let camera = super::camera::HostCamera::claim(&mut hosts);
+         Self {
++            camera,
+             hosts,
+             usb4: usb4
+                 .into_iter()
+@@ -228,6 +232,25 @@
+     /// them. What the poll took beyond these is its reports of changes.
+     pub(super) fn split(&self) -> &Split<PIECES> {
+         &self.split
++    }
++
++    /// The guest's end of the built-in camera, when one is lent.
++    pub(super) fn guest_camera(&self) -> Option<stela_soc::usb::camera::Camera> {
++        self.camera.as_ref()?.guest()
++    }
++
++    /// The built-in camera's turn.
++    pub(super) fn serve_camera(&mut self, devices: &super::parallel::Board) {
++        if let Some(camera) = &mut self.camera {
++            camera.serve(&mut self.hosts, &mut self.dma, self.root, devices);
++        }
++    }
++
++    /// Put the built-in camera out, for good.
++    pub(super) fn stop_camera(&mut self) {
++        if let Some(camera) = &mut self.camera {
++            camera.stop(&mut self.dma, self.root);
++        }
+     }
+ 
+     /// The loader's root, where the devices' owners are dropped.
+--- a/crates/stela-boot/src/engine.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine.rs	2026-12-26 03:15:18
+@@ -18,6 +18,7 @@
+ mod aml;
+ mod amx_profile;
+ mod audio;
++mod camera;
+ mod battery;
+ mod bluetooth;
+ mod boot_image;
+--- a/crates/stela-boot-core/src/options/parse.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/options/parse.rs	2026-12-26 03:15:18
+@@ -188,6 +188,7 @@
+             "--intel-wifi-wide" => options.intel_wifi_wide = true,
+             NO_INTEL_WIFI_WIDE => options.no_intel_wifi_wide = true,
+             INTEL_BLUETOOTH_ROM => options.intel_bluetooth_rom = true,
++            CAMERA => options.camera = true,
+             INTEL_WIFI_7000 => options.intel_wifi_7000 = true,
+             MAINTENANCE_WRITE => options.maintenance_write = true,
+             SINGLE_USER => options.single_user = true,
+--- a/crates/stela-boot-core/src/options/tests/fork_lines.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/options/tests/fork_lines.rs	2026-12-26 03:15:18
+@@ -99,8 +99,14 @@
+     value(option) == "on"
+ }
+ 
+-fn forks() -> [Fork; 32] {
++fn forks() -> [Fork; 33] {
+     [
++        Fork {
++            valid: &["--camera"],
++            set: |o, _| o.camera = true,
++            bad: &[],
++            duplicate: None,
++        },
+         Fork {
+             valid: &["--acpi-hardware"],
+             set: |o, _| o.acpi_hardware = true,
+--- a/crates/stela-boot-core/src/options/tests.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/options/tests.rs	2026-12-26 03:15:25
+@@ -1388,6 +1388,18 @@
+     );
+ }
+ 
++/// The built-in camera stays with the PC in every boot that does not ask for
++/// it, whatever the boot turns on by itself.
++#[test]
++fn camera_is_off_unless_given() {
++    let mut plain = System::default();
++    plain.apply_feature_defaults();
++    assert!(!plain.camera && !plain.to_string().contains(CAMERA));
++    let mut asked = System::parse("--system --input --camera").unwrap();
++    asked.apply_feature_defaults();
++    assert!(asked.camera && asked.to_string().contains(CAMERA));
++}
++
+ /// The legacy ROM's setup is new: no line gets it unless it asks, and one
+ /// that asks keeps it through the round trip.
+ #[test]
+--- a/crates/stela-boot-core/src/options.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/options.rs	2026-12-26 03:15:18
+@@ -170,6 +170,10 @@
+ /// plays the guest's sound before the HD Audio controllers are tried.
+ /// Without it the HD Audio controllers alone play it, as before.
+ pub const USB_AUDIO: &str = "--usb-audio";
++/// Lends the guest the laptop's built-in camera (USB 30c9:00f7 alone), as
++/// the USB camera it is. Off unless given: the camera is new here, and
++/// without this it is never configured.
++pub const CAMERA: &str = "--camera";
+ /// Leaves the guest without the speaker a boot with `--input` gets by
+ /// default ([`System::apply_feature_defaults`]).
+ pub const NO_AUDIO: &str = "--no-audio";
+@@ -1091,6 +1095,9 @@
+     /// ([`INTEL_BLUETOOTH_ROM`], `stela_drivers`' `bluetooth::intel::rom`).
+     /// Off unless given.
+     pub intel_bluetooth_rom: bool,
++    /// Lend the guest the built-in camera ([`CAMERA`], `stela_drivers`'
++    /// `usb::camera`).
++    pub camera: bool,
+     /// Start the Wi-Fi of an Intel Wireless-AC 3165 ([`INTEL_WIFI_7000`],
+     /// `stela_drivers`' `net::wifi::intel::gen1`). Off unless given.
+     pub intel_wifi_7000: bool,
+@@ -1269,6 +1276,7 @@
+             intel_wifi_wide: false,
+             no_intel_wifi_wide: false,
+             intel_bluetooth_rom: false,
++            camera: false,
+             intel_wifi_7000: false,
+             ecid: None,
+             network_check: None,
+@@ -2022,6 +2030,7 @@
+         line.flag("--intel-wifi-wide", self.intel_wifi_wide)?;
+         line.flag(NO_INTEL_WIFI_WIDE, self.no_intel_wifi_wide)?;
+         line.flag(INTEL_BLUETOOTH_ROM, self.intel_bluetooth_rom)?;
++        line.flag(CAMERA, self.camera)?;
+         line.flag(INTEL_WIFI_7000, self.intel_wifi_7000)?;
+         line.flag("--monitor-trace", self.monitor_trace)?;
+         line.flag("--display-trace", self.display_trace)?;
+--- a/crates/stela-drivers/src/usb/camera/tests.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/usb/camera/tests.rs	2026-12-26 04:09:42
+@@ -0,0 +1,106 @@
++use super::*;
++use alloc::vec;
++use crate::usb::{descriptor::setup, xhci::model};
++
++/// A camera shaped as the laptop's: picture and infrared functions, a
++/// sensor and a firmware update interface.
++pub(crate) fn configuration() -> Vec<u8> {
++    let mut bytes = vec![9, 2, 0, 0, 6, 1, 0, 0x80, 250];
++    for part in [
++        &[8, 11, 0, 2, 14, 3, 0, 0][..],
++        &[9, 4, 0, 0, 1, 14, 1, 0, 0],
++        &[13, 0x24, 1, 0x10, 1, 0, 0, 0, 0, 0, 0, 1, 1],
++        &[17, 0x24, 2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0],
++        &[11, 0x24, 5, 2, 1, 0, 0, 2, 0, 0, 0],
++        &[9, 0x24, 6, 4, 0, 0, 0, 0, 0],
++        &[7, 5, 0x87, 3, 16, 0, 8],
++        &[9, 4, 1, 0, 0, 14, 2, 0, 0],
++        &[9, 4, 1, 1, 1, 14, 2, 0, 0],
++        &[7, 5, 0x81, 5, 0xfc, 0x13, 1],
++        &[9, 4, 2, 0, 0, 3, 0, 0, 0],
++        &[9, 4, 3, 0, 0, 0xfe, 1, 1, 0],
++        &[9, 4, 4, 0, 0, 0xff, 0, 0, 0],
++        &[9, 4, 5, 0, 0, 14, 2, 0, 0],
++    ] {
++        bytes.extend_from_slice(part);
++    }
++    bytes[2] = bytes.len() as u8;
++    bytes
++}
++
++fn device() -> xhci::Device {
++    let mut device = model::device(vec![configuration()]);
++    device.configuration = configuration();
++    device.speed = xhci::HIGH_SPEED;
++    device.descriptor = [
++        18, 1, 1, 2, 0xef, 2, 1, 64, 0xc9, 0x30, 0xf7, 0, 0x20, 0x10, 3, 1, 2, 1,
++    ];
++    device
++}
++
++#[test]
++fn only_the_built_in_camera_is_taken() {
++    assert!(is_camera(&device(), true));
++    assert!(!is_camera(&device(), false), "behind a hub");
++    for (at, value) in [(8, 0xca), (10, 0xf6), (4, 0), (6, 0)] {
++        let mut other = device();
++        other.descriptor[at] = value;
++        assert!(!is_camera(&other, true), "descriptor byte {at}");
++    }
++    let mut other = device();
++    other.speed = xhci::SUPER_SPEED;
++    assert!(!is_camera(&other, true));
++    let mut other = device();
++    // The camera's IDs on a device with no video function.
++    other.configuration = vec![9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 3, 1, 1, 0];
++    assert!(!is_camera(&other, true));
++}
++
++#[test]
++fn requests_that_only_a_picture_does_not_need_are_refused() {
++    let shape = Shape::of(&device());
++    let access = |kind, code, value, index, length| {
++        shape.access(setup(kind, code, value, index, length))
++    };
++    use Access::*;
++    for (expected, kind, code, value, index) in [
++        (Forward, 0x80, 6, 0x301, 0x409), // a string
++        (Forward, 0x81, 6, 0x2200, 2),    // the sensor's report descriptor
++        (Configure(1), 0, 9, 1, 0),
++        (Configure(0), 0, 9, 0, 0),
++        (Refuse, 0, 9, 2, 0),
++        (Refuse, 0, 5, 9, 0), // SET_ADDRESS belongs to the host's controller
++        (Refuse, 0, 3, 2, 0), // a USB test mode
++        (Select(1, 1), 1, 11, 1, 1),
++        (Select(1, 0), 1, 11, 0, 1),
++        (Refuse, 1, 11, 2, 1),
++        (Done, 1, 11, 0, 0),
++        (ClearHalt(0x87), 2, 1, 0, 0x87),
++        (Done, 2, 1, 0, 0x81),
++        (Refuse, 2, 1, 0, 0x83),
++        (Forward, 0xa1, 0x81, 0x100, 1),    // probe
++        (Forward, 0x21, 1, 0x100, 1),       // probe
++        (Forward, 0x21, 1, 0x200, 1),       // commit
++        (Forward, 0x21, 1, 0x200, 0x200),   // brightness
++        (Forward, 0x21, 1, 0x200, 0x100),   // exposure
++        (Forward, 0xa1, 0x86, 0x100, 0x400), // an extension unit's GET_INFO
++        (Refuse, 0x21, 1, 0x100, 0x400),    // and a write to it
++        (Refuse, 0x21, 1, 0x100, 0x900),    // a unit that does not exist
++        (Refuse, 0x21, 0, 1000, 3),         // DFU_DETACH
++        (Refuse, 0x21, 1, 0, 3),            // DFU_DNLOAD
++        (Refuse, 0xa1, 2, 0, 3),            // DFU_UPLOAD
++        (Refuse, 0x21, 9, 0x300, 2),        // the sensor's SET_REPORT
++        (Forward, 0x21, 0x0a, 0, 2),
++        (Refuse, 0x40, 1, 0, 0),
++        (Refuse, 0xc0, 1, 0, 0),
++        (Refuse, 0x41, 1, 0, 1),
++        (Refuse, 0xa1, 1, 0, 4),
++        (Refuse, 0xa1, 1, 0, 9),
++    ] {
++        assert_eq!(
++            access(kind, code, value, index, 1),
++            expected,
++            "{kind:#x} {code:#x} {value:#x} {index:#x}"
++        );
++    }
++}
+--- a/crates/stela-drivers/src/usb/camera.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/usb/camera.rs	2026-12-26 03:43:48
+@@ -0,0 +1,905 @@
++// SPDX-License-Identifier: GPL-2.0-only
++//! The laptop's built-in camera, lent whole to the guest (`--camera`).
++//!
++//! No picture is decoded here: the guest's own USB Video Class driver runs
++//! the camera through its real descriptors, and this owner carries its
++//! control requests and the packets of its isochronous and interrupt
++//! endpoints. Only [`IDS`] on a root port is ever claimed, and only while
++//! [`ENABLED`] is set, so no other USB device is reachable through it.
++//!
++//! The camera streams only while the guest has a streaming alternate
++//! setting selected, as on a real cable: that selection is what lights its
++//! lamp. This owner deselects it when the guest resets the port, when a
++//! transfer fails, when the guest stops collecting for [`UNREAD_US`] and at
++//! [`Camera::stop`]. Queues are bounded and never logged: when the guest
++//! falls behind, pictures are dropped, not kept.
++//!
++//! What a camera application does not need is refused ([`Access`]): vendor
++//! requests, the firmware update interface, and writes to extension units,
++//! through which such modules reach their lamp and their flash memory.
++use super::{
++    descriptor::{
++        CLEAR_FEATURE, Endpoint, GET_DESCRIPTOR, Interface, SET_CONFIGURATION, SET_INTERFACE,
++        interfaces,
++    },
++    forwarding::{self, Request, Status},
++    xhci::{self, IsoStatus},
++};
++use crate::{block::BlockError, bus::dma::DmaAllocator};
++use alloc::{collections::VecDeque, string::String, vec::Vec};
++use core::sync::atomic::{AtomicBool, Ordering};
++
++/// Whether the camera is lent to the guest (`--camera`), set before the
++/// first controller starts. Clear, no controller treats it differently from
++/// any other device.
++pub static ENABLED: AtomicBool = AtomicBool::new(false);
++
++/// The one camera taken: the Lenovo Yoga 7 2-in-1 14AKP10's.
++pub const IDS: (u16, u16) = (0x30c9, 0x00f7);
++
++/// Why the class drivers leave the camera alone.
++pub(crate) const RESERVED: &str = "the built-in camera, kept for macOS (--camera)";
++
++const CLASS_VIDEO: u8 = 0x0e;
++const CLASS_HID: u8 = 0x03;
++const VIDEO_CONTROL: u8 = 1;
++const VIDEO_STREAMING: u8 = 2;
++const CS_INTERFACE: u8 = 0x24;
++const ISOCHRONOUS: u8 = 1;
++const INTERRUPT: u8 = 3;
++
++/// Microframes a request covers: 21 of 3 x 1024 bytes fit its 64 KiB.
++const REQUEST_PACKETS: usize = 21;
++/// Requests queued for one stream, 15.75 ms of it, and for each of two.
++const REQUESTS_ALONE: usize = 6;
++const REQUESTS_SHARED: usize = 4;
++/// How often a stream's oldest request is looked at.
++const STREAM_POLL_US: u64 = 500;
++/// How often the status and sensor endpoints are looked at.
++const INTERRUPT_POLL_US: u64 = 8_000;
++/// Packets kept for the guest: 64 ms, at most 1.5 MB.
++const KEPT_PACKETS: usize = 512;
++/// The guest's requests waiting for the one under way.
++const KEPT_ORDERS: usize = 4;
++/// A stream the guest has not read for this long is stopped.
++pub const UNREAD_US: u64 = 10_000_000;
++/// Requests that failed in a row before the stream counts as broken.
++const STREAM_FAILURES: u32 = 8;
++/// Requests the owner holds for all streams together.
++const REQUESTS_HELD: usize = 8;
++/// How long a camera that is asked to stop may take before its port is
++/// turned off instead.
++const PARK_US: u64 = 500_000;
++/// How often a camera that failed is brought back with no stream working in
++/// between, before it stays unplugged until the next boot.
++const STRIKES: u32 = 4;
++/// How often a camera that left the bus is taken up again: each time takes
++/// new DMA pages of a pool that lasts the whole boot.
++const RETURNS: u32 = 4;
++
++/// Whether `device`, on a root port when `on_root`, is the camera.
++pub(crate) fn is_camera(device: &xhci::Device, on_root: bool) -> bool {
++    let d = &device.descriptor;
++    let word = |at: usize| u16::from_le_bytes([d[at], d[at + 1]]);
++    let video = |subclass: u8| {
++        interfaces(&device.configuration)
++            .iter()
++            .any(|i| (i.class, i.subclass) == (CLASS_VIDEO, subclass))
++    };
++    on_root
++        && device.speed == xhci::HIGH_SPEED
++        && (word(8), word(10)) == IDS
++        // A function made of interface associations, as a UVC one is.
++        && d[4..7] == [0xef, 2, 1]
++        && device.configurations.len() == 1
++        && video(VIDEO_CONTROL)
++        && video(VIDEO_STREAMING)
++}
++
++/// What becomes of a guest's request on endpoint 0.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Access {
++    /// Sent to the camera as it is.
++    Forward,
++    /// Answered as done: it changes nothing on the camera.
++    Done,
++    /// Answered with a STALL.
++    Refuse,
++    Configure(u8),
++    Select(u8, u8),
++    ClearHalt(u8),
++}
++
++/// What the descriptors say the policy needs.
++struct Shape {
++    configuration: u8,
++    interfaces: Vec<Interface>,
++}
++
++impl Shape {
++    fn of(device: &xhci::Device) -> Self {
++        Self {
++            configuration: device.configuration_value(),
++            interfaces: interfaces(&device.configuration),
++        }
++    }
++
++    fn class(&self, number: u8) -> Option<(u8, u8)> {
++        self.interfaces
++            .iter()
++            .find(|i| i.number == number)
++            .map(|i| (i.class, i.subclass))
++    }
++
++    fn alternates(&self, number: u8) -> usize {
++        self.interfaces
++            .iter()
++            .filter(|i| i.number == number)
++            .count()
++    }
++
++    /// The kind (UVC table A-5) of the unit or terminal `id` of a
++    /// VideoControl interface.
++    fn entity(&self, number: u8, id: u8) -> Option<u8> {
++        self.interfaces
++            .iter()
++            .filter(|i| i.number == number)
++            .flat_map(|i| &i.extra)
++            .find(|d| d.len() > 3 && d[1] == CS_INTERFACE && d[2] != 1 && d[3] == id)
++            .map(|d| d[2])
++    }
++
++    fn endpoint(&self, address: u8) -> Option<&Endpoint> {
++        self.interfaces
++            .iter()
++            .flat_map(|i| &i.endpoints)
++            .find(|e| e.address == address)
++    }
++
++    fn access(&self, request: [u8; 8]) -> Access {
++        const INPUT_TERMINAL: u8 = 2;
++        const SELECTOR_UNIT: u8 = 4;
++        const PROCESSING_UNIT: u8 = 5;
++        const SET_CUR: u8 = 1;
++        const SET_IDLE: u8 = 0x0a;
++        const SET_PROTOCOL: u8 = 0x0b;
++        let [kind, code, ..] = request;
++        let word = |at: usize| u16::from_le_bytes([request[at], request[at + 1]]);
++        let (value, index) = (word(2), word(4));
++        let (number, entity) = (index as u8, (index >> 8) as u8);
++        match (kind, code) {
++            (0x80 | 0x81, GET_DESCRIPTOR) => Access::Forward,
++            (0, SET_CONFIGURATION) if value == 0 || value == u16::from(self.configuration) => {
++                Access::Configure(value as u8)
++            }
++            (1, SET_INTERFACE) if entity == 0 && value < 256 => match self.alternates(number) {
++                0 => Access::Refuse,
++                1 if value == 0 => Access::Done,
++                _ if self
++                    .interfaces
++                    .iter()
++                    .any(|i| (i.number, u16::from(i.alternate)) == (number, value)) =>
++                {
++                    Access::Select(number, value as u8)
++                }
++                _ => Access::Refuse,
++            },
++            (2, CLEAR_FEATURE) if value == 0 && entity == 0 => match self.endpoint(number) {
++                Some(endpoint) if endpoint.kind() == ISOCHRONOUS => Access::Done,
++                Some(_) => Access::ClearHalt(number),
++                None => Access::Refuse,
++            },
++            // Class requests, to an interface only.
++            (0xa1, _) => match self.class(number) {
++                Some((CLASS_VIDEO | CLASS_HID, _)) => Access::Forward,
++                _ => Access::Refuse,
++            },
++            (0x21, SET_CUR) => match self.class(number) {
++                Some((CLASS_VIDEO, VIDEO_STREAMING)) if entity == 0 => Access::Forward,
++                Some((CLASS_VIDEO, VIDEO_CONTROL))
++                    if entity == 0
++                        || matches!(
++                            self.entity(number, entity),
++                            Some(INPUT_TERMINAL | SELECTOR_UNIT | PROCESSING_UNIT)
++                        ) =>
++                {
++                    Access::Forward
++                }
++                _ => Access::Refuse,
++            },
++            (0x21, SET_IDLE | SET_PROTOCOL)
++                if self.class(number).is_some_and(|(class, _)| class == CLASS_HID) =>
++            {
++                Access::Forward
++            }
++            _ => Access::Refuse,
++        }
++    }
++}
++
++/// One microframe of a stream for the guest: its bytes, or that they were
++/// lost.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Packet {
++    pub endpoint: u8,
++    pub data: Option<Vec<u8>>,
++}
++
++/// What an interrupt endpoint said: a transfer's bytes, or that it halted.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Event {
++    pub endpoint: u8,
++    pub data: Option<Vec<u8>>,
++}
++
++/// The camera's answer to the guest's request `serial`: its IN data, or
++/// `None` for a STALL.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Answer {
++    pub serial: u64,
++    pub data: Option<Vec<u8>>,
++}
++
++struct Order {
++    serial: u64,
++    setup: [u8; 8],
++    data: Vec<u8>,
++}
++
++struct Active {
++    /// The guest's request, unless this owner started it.
++    serial: Option<u64>,
++    step: forwarding::Step,
++    endpoints: bool,
++    /// The interrupt endpoint whose halt it clears.
++    clears: Option<u8>,
++    /// When a camera being stopped has had its time.
++    until: Option<u64>,
++}
++
++struct Stream {
++    endpoint: u8,
++    payload: usize,
++    requests: VecDeque<Request>,
++    polled: Option<u64>,
++    failures: u32,
++    /// When the guest last read it, or it started.
++    read: u64,
++}
++
++struct Watch {
++    endpoint: u8,
++    length: usize,
++    request: Option<Request>,
++    halted: bool,
++}
++
++/// Moving counts for the boot log; none describes a picture.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Counters {
++    /// Packets with bytes taken from the camera.
++    pub packets: u64,
++    /// Packets the bus or a late service lost.
++    pub lost: u64,
++    /// Times the guest fell a whole queue behind.
++    pub overruns: u64,
++    /// Requests refused by policy.
++    pub refused: u64,
++    /// Failures the camera was stopped and plugged in again for.
++    pub recoveries: u32,
++}
++
++pub struct Camera {
++    owner: forwarding::Device,
++    shape: Shape,
++    /// Off the bus, or given up: the guest sees its port empty.
++    gone: bool,
++    /// It could not even be cut off its port: tried again each turn.
++    lit: bool,
++    /// Stopped for good ([`Self::stop`]).
++    stopped: bool,
++    /// Counts each time the guest must find the camera plugged in anew.
++    epoch: u64,
++    /// A device that came back and could not be claimed.
++    refused: Option<xhci::SlotId>,
++    reset: bool,
++    orders: VecDeque<Order>,
++    active: Option<Active>,
++    answers: VecDeque<Answer>,
++    streams: Vec<Stream>,
++    status: Vec<Watch>,
++    status_polled: Option<u64>,
++    packets: VecDeque<Packet>,
++    events: VecDeque<Event>,
++    /// The streams the guest read since the last turn.
++    guest_read: Vec<u8>,
++    strikes: u32,
++    returns: u32,
++    counters: Counters,
++}
++
++/// The one camera on `hosts`, its host and slot; `None` when there is none
++/// or more than one.
++fn find(hosts: &[xhci::Host]) -> Option<(usize, xhci::SlotId)> {
++    let mut found = hosts.iter().enumerate().flat_map(|(n, host)| {
++        host.inventory()
++            .iter()
++            .filter(|device| is_camera(device, host.on_root(device.id)))
++            .map(move |device| (n, device.id))
++    });
++    let only = found.next()?;
++    found.next().is_none().then_some(only)
++}
++
++impl Camera {
++    /// Claim the camera on `hosts`: `None` when it is off ([`ENABLED`]),
++    /// absent or ambiguous. The camera stays unconfigured and dark.
++    pub fn claim(hosts: &mut [xhci::Host]) -> Option<Result<Self, BlockError>> {
++        if !ENABLED.load(Ordering::Relaxed) {
++            return None;
++        }
++        let (host, id) = find(hosts)?;
++        Some(hosts[host].forward_device(id).map(Self::new))
++    }
++
++    fn new(mut owner: forwarding::Device) -> Self {
++        owner.batch_isochronous();
++        Self {
++            shape: Shape::of(owner.descriptors()),
++            owner,
++            gone: false,
++            lit: false,
++            stopped: false,
++            epoch: 1,
++            refused: None,
++            reset: false,
++            orders: VecDeque::new(),
++            active: None,
++            answers: VecDeque::new(),
++            streams: Vec::new(),
++            status: Vec::new(),
++            status_polled: None,
++            packets: VecDeque::new(),
++            events: VecDeque::new(),
++            guest_read: Vec::new(),
++            strikes: 0,
++            returns: 0,
++            counters: Counters::default(),
++        }
++    }
++
++    /// The camera's own descriptors, byte for byte.
++    pub fn device(&self) -> &xhci::Device {
++        self.owner.descriptors()
++    }
++
++    pub fn location(&self) -> &str {
++        &self.device().location
++    }
++
++    pub fn counters(&self) -> Counters {
++        self.counters
++    }
++
++    /// Whether the camera has a streaming setting selected.
++    pub fn streaming(&self) -> bool {
++        !self.streams.is_empty()
++    }
++
++    /// Which plugging-in of the camera this is, `None` while it is out.
++    pub fn plugged(&self) -> Option<u64> {
++        (!self.gone && !self.stopped).then_some(self.epoch)
++    }
++
++    /// The guest reset the port: its requests are void and the camera goes
++    /// back to its unconfigured state.
++    pub fn reset(&mut self) {
++        self.reset = true;
++        self.void();
++    }
++
++    fn void(&mut self) {
++        self.orders.clear();
++        self.answers.clear();
++        self.packets.clear();
++        self.events.clear();
++    }
++
++    /// A guest's request with its OUT data; [`Self::take_answer`] gives the
++    /// answer under the same `serial`. A new request replaces those waiting.
++    pub fn request(&mut self, serial: u64, setup: [u8; 8], data: Vec<u8>) {
++        if self.orders.len() >= KEPT_ORDERS {
++            self.orders.pop_front();
++        }
++        self.orders.push_back(Order {
++            serial,
++            setup,
++            data,
++        });
++    }
++
++    pub fn take_answer(&mut self) -> Option<Answer> {
++        self.answers.pop_front()
++    }
++
++    pub fn take_packet(&mut self) -> Option<Packet> {
++        self.packets.pop_front()
++    }
++
++    pub fn take_event(&mut self) -> Option<Event> {
++        self.events.pop_front()
++    }
++
++    /// Whether the guest's end has something to collect.
++    pub fn has_output(&self) -> bool {
++        !(self.answers.is_empty() && self.packets.is_empty() && self.events.is_empty())
++    }
++
++    /// The guest read the stream of `endpoint` since the last call.
++    pub fn guest_read(&mut self, endpoint: u8) {
++        if !self.guest_read.contains(&endpoint) {
++            self.guest_read.push(endpoint);
++        }
++    }
++
++    /// Whether [`Self::service`] has something to do at `now`, in
++    /// microseconds, without a look at the controller.
++    pub fn due(&self, now: u64) -> bool {
++        let passed = |at: Option<u64>, us: u64| at.is_none_or(|at| now.wrapping_sub(at) >= us);
++        !self.stopped
++            && (self.gone
++                || self.reset
++                || self.active.is_some()
++                || !self.orders.is_empty()
++                || self.streams.iter().any(|s| passed(s.polled, STREAM_POLL_US))
++                || !self.status.is_empty() && passed(self.status_polled, INTERRUPT_POLL_US))
++    }
++
++    /// One turn: the guest's orders, then the endpoints. It never waits for
++    /// the camera; the controller's own commands take microseconds.
++    pub fn service(&mut self, hosts: &mut [xhci::Host], now: u64, dma: &mut dyn DmaAllocator) {
++        if self.stopped {
++            return;
++        }
++        if self.gone {
++            if self.lit {
++                self.lit = self.owner.cut().is_err();
++            } else {
++                self.returned(hosts);
++            }
++            return;
++        }
++        if !self.owner.present() {
++            self.leave();
++            return;
++        }
++        for endpoint in core::mem::take(&mut self.guest_read) {
++            for stream in self.streams.iter_mut().filter(|s| s.endpoint == endpoint) {
++                stream.read = now;
++            }
++        }
++        if core::mem::take(&mut self.reset) {
++            self.unconfigure(now);
++        }
++        self.advance(now, dma);
++        while !self.gone
++            && self.active.is_none()
++            && let Some(order) = self.orders.pop_front()
++        {
++            self.begin(order, now, dma);
++            self.advance(now, dma);
++        }
++        // While endpoint 0 recovers from a request the camera refused, the
++        // others go on by themselves: their queues outlast it.
++        let recovering = self.active.as_ref().is_some_and(|a| a.step.recovering());
++        if !self.gone && !recovering && self.pump(now, dma).is_err() {
++            self.recover(now);
++        }
++        if !self.gone
++            && self
++                .streams
++                .iter()
++                .any(|s| now.wrapping_sub(s.read) >= UNREAD_US)
++        {
++            // The guest holds the setting but no longer reads: a stopped or
++            // hung system must not leave the camera on.
++            self.recover(now);
++        }
++    }
++
++    /// The camera left the bus: nothing of it is left to stop.
++    fn leave(&mut self) {
++        self.gone = true;
++        self.active = None;
++        self.streams.clear();
++        self.status.clear();
++        self.reset = false;
++        self.void();
++    }
++
++    /// The same camera, back on its port, as a new plugging-in.
++    fn returned(&mut self, hosts: &mut [xhci::Host]) {
++        if self.owner.present() || self.returns >= RETURNS {
++            return;
++        }
++        let Some((host, id)) = find(hosts) else {
++            return;
++        };
++        if self.refused == Some(id) {
++            return;
++        }
++        let same = hosts[host].inventory().iter().any(|device| {
++            device.id == id
++                && device.descriptor == self.device().descriptor
++                && device.configurations == self.device().configurations
++        });
++        match same.then(|| hosts[host].forward_device(id)) {
++            Some(Ok(owner)) => {
++                self.owner = owner;
++                self.owner.batch_isochronous();
++                self.gone = false;
++                self.reset = false;
++                self.epoch += 1;
++                self.returns += 1;
++                self.strikes = 0;
++                self.void();
++            }
++            _ => self.refused = Some(id),
++        }
++    }
++
++    /// Forget everything under way.
++    fn drop_work(&mut self) {
++        if let Some(active) = self.active.take() {
++            self.owner.abandon(active.step);
++        }
++        self.streams.clear();
++        self.status.clear();
++        self.void();
++    }
++
++    /// Stop everything and have the guest find the camera plugged in anew.
++    fn recover(&mut self, now: u64) {
++        self.drop_work();
++        self.counters.recoveries += 1;
++        self.strikes += 1;
++        self.epoch += 1;
++        if self.strikes >= STRIKES {
++            self.cut();
++        } else {
++            self.park(now);
++        }
++    }
++
++    /// Have the camera stop, within [`PARK_US`] or by its port.
++    fn park(&mut self, now: u64) {
++        match self.owner.begin_park() {
++            Ok(step) => {
++                self.active = Some(Active {
++                    serial: None,
++                    step,
++                    endpoints: true,
++                    clears: None,
++                    until: Some(now.wrapping_add(PARK_US)),
++                });
++            }
++            Err(_) => self.cut(),
++        }
++    }
++
++    /// Put a camera that does not stop by itself out by turning its port
++    /// off. The controllers' next poll finds it there anew.
++    fn cut(&mut self) {
++        self.drop_work();
++        self.gone = true;
++        self.lit = self.owner.cut().is_err();
++    }
++
++    /// The guest's port reset.
++    fn unconfigure(&mut self, now: u64) {
++        // One already being stopped keeps its time.
++        if self.active.as_ref().is_some_and(|a| a.until.is_some()) {
++            return;
++        }
++        if let Some(active) = self.active.take() {
++            self.owner.abandon(active.step);
++        }
++        self.streams.clear();
++        self.status.clear();
++        if self.owner.configuration() != Some(0) {
++            self.park(now);
++        }
++    }
++
++    /// Forget what the owner cancelled.
++    fn discard(&mut self) {
++        let _ = self.owner.take_completions();
++    }
++
++    fn answer(&mut self, serial: Option<u64>, data: Option<Vec<u8>>) {
++        if let Some(serial) = serial {
++            self.answers.push_back(Answer { serial, data });
++        }
++    }
++
++    fn begin(&mut self, order: Order, now: u64, dma: &mut dyn DmaAllocator) {
++        let serial = Some(order.serial);
++        let access = self.shape.access(order.setup);
++        let begun = match access {
++            Access::Done => return self.answer(serial, Some(Vec::new())),
++            Access::Refuse => {
++                self.counters.refused += 1;
++                return self.answer(serial, None);
++            }
++            Access::Forward => self.owner.begin_control(order.setup, &order.data),
++            Access::Configure(value) => {
++                self.halt_endpoints(None);
++                self.owner.begin_configure(value, dma)
++            }
++            Access::Select(number, alternate) => {
++                self.halt_endpoints(Some(number));
++                self.owner.begin_set_interface(number, alternate, dma)
++            }
++            Access::ClearHalt(address) => {
++                let _ = self.owner.cancel(address);
++                // Left alone until the camera cleared it.
++                for status in self.status.iter_mut().filter(|s| s.endpoint == address) {
++                    status.request = None;
++                    status.halted = true;
++                }
++                self.owner.begin_clear_halt(address)
++            }
++        };
++        self.discard();
++        match begun {
++            Ok(step) => {
++                self.active = Some(Active {
++                    serial,
++                    step,
++                    endpoints: matches!(access, Access::Configure(_) | Access::Select(..)),
++                    clears: match access {
++                        Access::ClearHalt(address) => Some(address),
++                        _ => None,
++                    },
++                    until: None,
++                });
++            }
++            Err(_) => {
++                self.answer(serial, None);
++                if self.owner.fenced() {
++                    self.recover(now);
++                }
++            }
++        }
++    }
++
++    /// Forget the streams of interface `number`, or all, which the owner is
++    /// about to retire.
++    fn halt_endpoints(&mut self, number: Option<u8>) {
++        let of = |address: u8| {
++            number.is_none_or(|number| {
++                self.shape
++                    .interfaces
++                    .iter()
++                    .filter(|i| i.number == number)
++                    .flat_map(|i| &i.endpoints)
++                    .any(|e| e.address == address)
++            })
++        };
++        self.streams.retain(|s| !of(s.endpoint));
++        self.status.retain(|s| !of(s.endpoint));
++        self.packets.retain(|p| !of(p.endpoint));
++        self.events.retain(|e| !of(e.endpoint));
++    }
++
++    fn advance(&mut self, now: u64, dma: &mut dyn DmaAllocator) {
++        let Some(mut active) = self.active.take() else {
++            return;
++        };
++        let Some(result) = self.owner.step(&mut active.step, dma) else {
++            let late = |until: u64| now.wrapping_sub(until) as i64 >= 0;
++            let over = active.until.is_some_and(late);
++            self.active = Some(active);
++            if over {
++                self.cut();
++            }
++            return;
++        };
++        if active.until.is_some() && result.is_err() {
++            return self.cut();
++        }
++        if result.is_ok() {
++            for status in self.status.iter_mut() {
++                status.halted &= active.clears != Some(status.endpoint);
++            }
++        }
++        let failed = result.is_err() && active.endpoints;
++        self.answer(active.serial, result.ok());
++        if failed || self.owner.fenced() {
++            self.recover(now);
++        } else if active.endpoints {
++            self.adopt(now);
++        }
++    }
++
++    /// Take up the endpoints a finished selection made active.
++    fn adopt(&mut self, now: u64) {
++        for endpoint in self.owner.endpoints() {
++            if !endpoint.is_in() {
++                continue;
++            }
++            let packet = usize::from(endpoint.max_packet & 0x7ff);
++            let known = |address: u8| {
++                self.streams.iter().any(|s| s.endpoint == address)
++                    || self.status.iter().any(|s| s.endpoint == address)
++            };
++            if known(endpoint.address) {
++                continue;
++            }
++            match endpoint.kind() {
++                ISOCHRONOUS => {
++                    self.streams.push(Stream {
++                        endpoint: endpoint.address,
++                        payload: packet * (usize::from(endpoint.max_packet >> 11 & 3) + 1),
++                        requests: VecDeque::new(),
++                        polled: None,
++                        failures: 0,
++                        read: now,
++                    });
++                }
++                INTERRUPT => self.status.push(Watch {
++                    endpoint: endpoint.address,
++                    length: packet,
++                    request: None,
++                    halted: false,
++                }),
++                _ => {}
++            }
++        }
++    }
++
++    /// Collect what the endpoints finished and queue them again.
++    fn pump(&mut self, now: u64, dma: &mut dyn DmaAllocator) -> Result<(), BlockError> {
++        let passed = |at: Option<u64>, us: u64| at.is_none_or(|at| now.wrapping_sub(at) >= us);
++        let queued = if self.streams.len() > 1 {
++            REQUESTS_SHARED
++        } else {
++            REQUESTS_ALONE
++        };
++        for n in 0..self.streams.len() {
++            if !passed(self.streams[n].polled, STREAM_POLL_US) {
++                continue;
++            }
++            self.streams[n].polled = Some(now);
++            while let Some(&request) = self.streams[n].requests.front() {
++                let Some(done) = self.owner.poll(request)? else {
++                    break;
++                };
++                self.streams[n].requests.pop_front();
++                self.collect(n, done)?;
++            }
++            // A second stream finds the first one's queue still long, which
++            // drains to its share as its requests end.
++            let others: usize = self.streams.iter().map(|s| s.requests.len()).sum::<usize>()
++                - self.streams[n].requests.len();
++            let queued = queued.min(REQUESTS_HELD.saturating_sub(others));
++            let stream = &mut self.streams[n];
++            while stream.requests.len() < queued {
++                let lengths = [stream.payload; REQUEST_PACKETS];
++                let request =
++                    self.owner
++                        .submit_isochronous(stream.endpoint, &lengths, &[], dma)?;
++                stream.requests.push_back(request);
++            }
++        }
++        if passed(self.status_polled, INTERRUPT_POLL_US) {
++            self.status_polled = Some(now);
++            for n in 0..self.status.len() {
++                self.watch(n)?;
++            }
++        }
++        Ok(())
++    }
++
++    fn collect(&mut self, stream: usize, done: forwarding::Completion) -> Result<(), BlockError> {
++        match done.status {
++            Status::Complete => {
++                self.streams[stream].failures = 0;
++                self.strikes = 0;
++            }
++            // The owner cancelled the whole endpoint: the requests after
++            // this one come back cancelled, each with what it had.
++            Status::Failed(_) => {
++                self.streams[stream].failures += 1;
++                if self.streams[stream].failures >= STREAM_FAILURES {
++                    return Err(BlockError::Protocol("the camera's stream keeps failing"));
++                }
++            }
++            _ => {}
++        }
++        let endpoint = self.streams[stream].endpoint;
++        for packet in done.packets {
++            let data = match packet.status {
++                Status::Isochronous(IsoStatus::Success | IsoStatus::Short) => Some(packet.data),
++                _ => None,
++            };
++            match &data {
++                // A microframe the camera had nothing for is not kept: the
++                // guest reads one whenever nothing is queued, which takes up
++                // the drift between the two clocks.
++                Some(data) if data.is_empty() => continue,
++                Some(_) => self.counters.packets += 1,
++                None => self.counters.lost += 1,
++            }
++            if self.packets.len() >= KEPT_PACKETS {
++                self.packets.clear();
++                self.counters.overruns += 1;
++                self.packets.push_back(Packet {
++                    endpoint,
++                    data: None,
++                });
++            }
++            self.packets.push_back(Packet { endpoint, data });
++        }
++        Ok(())
++    }
++
++    /// One interrupt endpoint: what it said, and the next transfer once the
++    /// guest took it.
++    fn watch(&mut self, n: usize) -> Result<(), BlockError> {
++        let endpoint = self.status[n].endpoint;
++        if self.status[n].halted || self.events.iter().any(|e| e.endpoint == endpoint) {
++            return Ok(());
++        }
++        if let Some(request) = self.status[n].request {
++            let Some(done) = self.owner.poll(request)? else {
++                return Ok(());
++            };
++            self.status[n].request = None;
++            match done.status {
++                Status::Complete if !done.data.is_empty() => {
++                    self.events.push_back(Event {
++                        endpoint,
++                        data: Some(done.data),
++                    });
++                    return Ok(());
++                }
++                Status::Complete => {}
++                _ => {
++                    self.status[n].halted = true;
++                    self.events.push_back(Event {
++                        endpoint,
++                        data: None,
++                    });
++                    return Ok(());
++                }
++            }
++        }
++        let length = self.status[n].length;
++        self.status[n].request = Some(self.owner.submit(endpoint, 0, length, &[])?);
++        Ok(())
++    }
++
++    /// Stop the camera for good: before the PC restarts or turns off, or
++    /// when the guest is no longer served. Whether it is out: by its own
++    /// answer, by its port, or because it is not there.
++    pub fn stop(&mut self, dma: &mut dyn DmaAllocator) -> bool {
++        if !core::mem::replace(&mut self.stopped, true) && !self.gone {
++            self.drop_work();
++            self.lit = self.owner.park(PARK_US, dma).is_err();
++        }
++        if self.lit {
++            self.lit = self.owner.cut().is_err();
++        }
++        self.gone = true;
++        !self.lit
++    }
++}
++
++/// A line for the boot log.
++pub fn describe(camera: &Camera) -> String {
++    alloc::format!("{} {}", camera.location(), camera.device().name())
++}
++
++#[cfg(test)]
++mod tests;
+--- a/crates/stela-drivers/src/usb/forwarding/configuration.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/forwarding/configuration.rs	2026-12-26 03:18:35
+@@ -4,8 +4,19 @@
+ //! reference; uncertainty fences the device instead of claiming a rollback.
+ use super::*;
+ 
++/// A change of one interface's setting.
++pub(super) struct Plan {
++    /// Every interface's setting after it.
++    pub settings: Vec<(u8, u8)>,
++    /// The new setting's endpoints.
++    pub endpoints: Vec<Endpoint>,
++    /// The old setting's endpoint addresses.
++    pub retired: Vec<u8>,
++    pub single_alternate: bool,
++}
++
+ impl Device {
+-    fn allocate_buffers(
++    pub(super) fn allocate_buffers(
+         &mut self,
+         endpoints: &[Endpoint],
+         dma: &mut dyn DmaAllocator,
+@@ -20,7 +31,7 @@
+         }
+         Ok(())
+     }
+-    fn install(
++    pub(super) fn install(
+         &mut self,
+         endpoints: &[Endpoint],
+         dma: &mut dyn DmaAllocator,
+@@ -55,60 +66,31 @@
+         Ok(())
+     }
+ 
+-    /// A repeated SET_CONFIGURATION is sent again: USB resets all
+-    /// interfaces/toggles even when bConfigurationValue has not changed.
+-    pub fn configure(&mut self, value: u8, dma: &mut dyn DmaAllocator) -> Result<(), BlockError> {
+-        self.ready()?;
+-        let (settings, endpoints) = if value == 0 {
+-            (Vec::new(), Vec::new())
+-        } else {
+-            let configuration = self
+-                .inventory
+-                .iter()
+-                .find(|c| c.value == value)
+-                .ok_or(BlockError::Unsupported("unknown USB configuration value"))?;
+-            let settings: Vec<_> = configuration
+-                .interfaces
+-                .iter()
+-                .filter(|i| i.alternate == 0)
+-                .map(|i| (i.number, 0))
+-                .collect();
+-            let endpoints = descriptors::active(configuration, &settings, self.physical.speed)?;
+-            (settings, endpoints)
+-        };
+-        self.allocate_buffers(&endpoints, dma)?;
+-        let addresses: Vec<_> = self.pipes.keys().copied().collect();
+-        self.retire(&addresses)?;
+-        let result = self
+-            .controller
+-            .borrow_mut()
+-            .device(self.physical.id)?
+-            .control(
+-                crate::usb::descriptor::setup(
+-                    0,
+-                    crate::usb::descriptor::SET_CONFIGURATION,
+-                    u16::from(value),
+-                    0,
+-                    0,
+-                ),
+-                &[],
+-            );
+-        if let Err(error) = result {
+-            self.fenced = true;
+-            return Err(error);
++    /// The first settings and their endpoints in configuration `value`.
++    pub(super) fn configuration_plan(
++        &self,
++        value: u8,
++    ) -> Result<(Vec<(u8, u8)>, Vec<Endpoint>), BlockError> {
++        if value == 0 {
++            return Ok((Vec::new(), Vec::new()));
+         }
+-        self.configuration = value;
+-        self.settings = settings;
+-        self.install(&endpoints, dma)
++        let configuration = self
++            .inventory
++            .iter()
++            .find(|c| c.value == value)
++            .ok_or(BlockError::Unsupported("unknown USB configuration value"))?;
++        let settings: Vec<_> = configuration
++            .interfaces
++            .iter()
++            .filter(|i| i.alternate == 0)
++            .map(|i| (i.number, 0))
++            .collect();
++        let endpoints = descriptors::active(configuration, &settings, self.physical.speed)?;
++        Ok((settings, endpoints))
+     }
+ 
+-    pub fn set_interface(
+-        &mut self,
+-        number: u8,
+-        alternate: u8,
+-        dma: &mut dyn DmaAllocator,
+-    ) -> Result<(), BlockError> {
+-        self.ready()?;
++    /// What selecting `alternate` of interface `number` changes.
++    pub(super) fn interface_plan(&self, number: u8, alternate: u8) -> Result<Plan, BlockError> {
+         let configuration = self
+             .inventory
+             .iter()
+@@ -145,6 +127,58 @@
+             .iter()
+             .map(|ep| ep.address)
+             .collect();
++        Ok(Plan {
++            settings,
++            endpoints,
++            retired: addresses,
++            single_alternate,
++        })
++    }
++
++    /// A repeated SET_CONFIGURATION is sent again: USB resets all
++    /// interfaces/toggles even when bConfigurationValue has not changed.
++    pub fn configure(&mut self, value: u8, dma: &mut dyn DmaAllocator) -> Result<(), BlockError> {
++        self.ready()?;
++        let (settings, endpoints) = self.configuration_plan(value)?;
++        self.allocate_buffers(&endpoints, dma)?;
++        let addresses: Vec<_> = self.pipes.keys().copied().collect();
++        self.retire(&addresses)?;
++        let result = self
++            .controller
++            .borrow_mut()
++            .device(self.physical.id)?
++            .control(
++                crate::usb::descriptor::setup(
++                    0,
++                    crate::usb::descriptor::SET_CONFIGURATION,
++                    u16::from(value),
++                    0,
++                    0,
++                ),
++                &[],
++            );
++        if let Err(error) = result {
++            self.fenced = true;
++            return Err(error);
++        }
++        self.configuration = value;
++        self.settings = settings;
++        self.install(&endpoints, dma)
++    }
++
++    pub fn set_interface(
++        &mut self,
++        number: u8,
++        alternate: u8,
++        dma: &mut dyn DmaAllocator,
++    ) -> Result<(), BlockError> {
++        self.ready()?;
++        let Plan {
++            settings,
++            endpoints,
++            retired: addresses,
++            single_alternate,
++        } = self.interface_plan(number, alternate)?;
+         self.allocate_buffers(&endpoints, dma)?;
+         self.retire(&addresses)?;
+         let result = self
+--- a/crates/stela-drivers/src/usb/forwarding/isochronous.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/forwarding/isochronous.rs	2026-12-26 03:08:11
+@@ -186,12 +186,16 @@
+             let mut controller = native.device(self.physical.id)?;
+             let pending = self.iso_requests.get_mut(&request).unwrap();
+             let mut failure = None;
+-            for (packet, schedule) in pending.packets.iter_mut().zip(schedules) {
+-                match controller.submit_iso_scheduled(
++            let last = pending.packets.len() - 1;
++            for (index, (packet, schedule)) in
++                pending.packets.iter_mut().zip(schedules).enumerate()
++            {
++                match controller.submit_iso_interrupting(
+                     endpoint.dci(),
+                     pending.buffer.physical() + packet.offset as u64,
+                     packet.length,
+                     schedule,
++                    !self.iso_batched || index == last,
+                 ) {
+                     Ok(ticket) => packet.ticket = Some(ticket),
+                     Err(error) => {
+--- a/crates/stela-drivers/src/usb/forwarding/stepped.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/usb/forwarding/stepped.rs	2026-12-26 03:43:48
+@@ -0,0 +1,276 @@
++// SPDX-License-Identifier: GPL-2.0-only
++//! The forwarding operations whose control transfer the device may answer
++//! late, in steps: each `begin_*` starts one and [`Device::step`] looks at
++//! it without waiting, for an owner served between a guest's slices. Their
++//! checks, order and failures are those of `configure` and `set_interface`:
++//! a host that knows no more of the device's state fences the owner, which
++//! only [`Device::begin_park`] opens again.
++use super::*;
++
++/// A control transfer under way and what its success changes.
++pub struct Step {
++    operation: xhci::Operation,
++    then: Then,
++}
++
++impl Step {
++    /// Whether the transfer failed and its endpoint is still being
++    /// recovered: the device takes no other work until the step ends.
++    pub fn recovering(&self) -> bool {
++        self.operation.recovering()
++    }
++}
++
++enum Then {
++    Nothing,
++    Configured {
++        value: u8,
++        settings: Vec<(u8, u8)>,
++        endpoints: Vec<Endpoint>,
++    },
++    Interface {
++        settings: Vec<(u8, u8)>,
++        endpoints: Vec<Endpoint>,
++    },
++}
++
++impl Device {
++    fn start(&mut self, request: [u8; 8], out: &[u8], then: Then) -> Result<Step, BlockError> {
++        let operation = self
++            .controller
++            .borrow_mut()
++            .device(self.physical.id)?
++            .start_control(request, out)?;
++        Ok(Step { operation, then })
++    }
++
++    /// The settings of each interface, `(number, alternate)`.
++    pub fn settings(&self) -> &[(u8, u8)] {
++        &self.settings
++    }
++
++    /// The endpoints of the active settings.
++    pub fn endpoints(&self) -> Vec<Endpoint> {
++        self.pipes.values().map(|pipe| pipe.endpoint).collect()
++    }
++
++    /// Start [`Self::control`].
++    pub fn begin_control(&mut self, request: [u8; 8], out: &[u8]) -> Result<Step, BlockError> {
++        self.admit_control(request, out)?;
++        self.start(request, out, Then::Nothing)
++    }
++
++    /// Start [`Self::clear_halt`].
++    pub fn begin_clear_halt(&mut self, address: u8) -> Result<Step, BlockError> {
++        self.ready()?;
++        let pipe = self
++            .pipes
++            .get(&address)
++            .ok_or(BlockError::Unsupported("inactive USB endpoint"))?;
++        if pipe.pending.is_some() || pipe.endpoint.kind() == 1 {
++            return Err(BlockError::Unsupported(
++                "halt clear requires idle non-isochronous endpoint",
++            ));
++        }
++        let operation = self
++            .controller
++            .borrow_mut()
++            .device(self.physical.id)?
++            .start_clear(&pipe.endpoint)?;
++        Ok(Step {
++            operation,
++            then: Then::Nothing,
++        })
++    }
++
++    /// Start [`Self::configure`]: every endpoint is retired, which the
++    /// controller acknowledges in microseconds, before the request goes out.
++    pub fn begin_configure(
++        &mut self,
++        value: u8,
++        dma: &mut dyn DmaAllocator,
++    ) -> Result<Step, BlockError> {
++        self.ready()?;
++        let (settings, endpoints) = self.configuration_plan(value)?;
++        self.allocate_buffers(&endpoints, dma)?;
++        let addresses: Vec<_> = self.pipes.keys().copied().collect();
++        self.retire(&addresses)?;
++        let request = crate::usb::descriptor::setup(
++            0,
++            crate::usb::descriptor::SET_CONFIGURATION,
++            u16::from(value),
++            0,
++            0,
++        );
++        self.start(
++            request,
++            &[],
++            Then::Configured {
++                value,
++                settings,
++                endpoints,
++            },
++        )
++        .inspect_err(|_| self.fenced = true)
++    }
++
++    /// Start [`Self::set_interface`]: the interface's old endpoints are
++    /// retired before the request goes out. A device that refuses the
++    /// request fences the owner, single alternate or not.
++    pub fn begin_set_interface(
++        &mut self,
++        number: u8,
++        alternate: u8,
++        dma: &mut dyn DmaAllocator,
++    ) -> Result<Step, BlockError> {
++        self.ready()?;
++        let plan = self.interface_plan(number, alternate)?;
++        self.allocate_buffers(&plan.endpoints, dma)?;
++        self.retire(&plan.retired)?;
++        let request = crate::usb::descriptor::setup(
++            1,
++            crate::usb::descriptor::SET_INTERFACE,
++            u16::from(alternate),
++            u16::from(number),
++            0,
++        );
++        self.start(
++            request,
++            &[],
++            Then::Interface {
++                settings: plan.settings,
++                endpoints: plan.endpoints,
++            },
++        )
++        .inspect_err(|_| self.fenced = true)
++    }
++
++    /// The step's result once the device answered, a control transfer's IN
++    /// data or else empty; never waits for the device.
++    pub fn step(
++        &mut self,
++        step: &mut Step,
++        dma: &mut dyn DmaAllocator,
++    ) -> Option<Result<Vec<u8>, BlockError>> {
++        let result = match self.controller.borrow_mut().device(self.physical.id) {
++            Ok(mut device) => device.poll(&mut step.operation)?,
++            Err(error) => Err(error),
++        };
++        Some(self.conclude(result, core::mem::replace(&mut step.then, Then::Nothing), dma))
++    }
++
++    fn conclude(
++        &mut self,
++        result: Result<Vec<u8>, BlockError>,
++        then: Then,
++        dma: &mut dyn DmaAllocator,
++    ) -> Result<Vec<u8>, BlockError> {
++        if result.is_err() && !matches!(then, Then::Nothing) {
++            self.fenced = true;
++        }
++        let data = result?;
++        match then {
++            Then::Nothing => return Ok(data),
++            Then::Configured {
++                value,
++                settings,
++                endpoints,
++            } => {
++                self.configuration = value;
++                self.settings = settings;
++                self.install(&endpoints, dma)?;
++            }
++            Then::Interface {
++                settings,
++                endpoints,
++            } => {
++                self.settings = settings;
++                self.install(&endpoints, dma)?;
++            }
++        }
++        Ok(data)
++    }
++
++    /// Give up a step: its transfer is cancelled on the host side, and the
++    /// owner is fenced when the device may have taken a state change.
++    pub fn abandon(&mut self, mut step: Step) {
++        loop {
++            let done = match self.controller.borrow_mut().device(self.physical.id) {
++                Ok(mut device) => device.abort(&mut step.operation).is_some(),
++                Err(_) => true,
++            };
++            if done {
++                break;
++            }
++            core::hint::spin_loop();
++        }
++        if !matches!(step.then, Then::Nothing) {
++            self.fenced = true;
++        }
++    }
++
++    /// Start bringing the device back to its unconfigured state, in which it
++    /// streams nothing, from whatever state a failure left it in; its success
++    /// opens a fenced owner again. An endpoint the controller did not retire
++    /// refuses it: [`Self::cut`] is then what stops the device.
++    pub fn begin_park(&mut self) -> Result<Step, BlockError> {
++        self.validate_identity()?;
++        self.fenced = false;
++        let addresses: Vec<u8> = self.pipes.keys().copied().collect();
++        self.retire(&addresses)
++            .and_then(|()| {
++                self.completed.clear();
++                self.start(
++                    crate::usb::descriptor::setup(
++                        0,
++                        crate::usb::descriptor::SET_CONFIGURATION,
++                        0,
++                        0,
++                        0,
++                    ),
++                    &[],
++                    Then::Configured {
++                        value: 0,
++                        settings: Vec::new(),
++                        endpoints: Vec::new(),
++                    },
++                )
++            })
++            .inspect_err(|_| self.fenced = true)
++    }
++
++    /// [`Self::begin_park`] to its end, for `micros` at most.
++    pub fn park(&mut self, micros: u64, dma: &mut dyn DmaAllocator) -> Result<(), BlockError> {
++        let deadline = self
++            .controller
++            .borrow()
++            .clock
++            .try_deadline(micros)
++            .map_err(|_| BlockError::Unsupported("USB park clock unavailable"))?;
++        let mut step = self.begin_park()?;
++        loop {
++            if let Some(result) = self.step(&mut step, dma) {
++                return result.map(|_| ());
++            }
++            if deadline.passed() {
++                self.abandon(step);
++                return Err(BlockError::Timeout);
++            }
++            core::hint::spin_loop();
++        }
++    }
++
++    /// Cut a device on a root port off the bus at once, asking neither it
++    /// nor the command ring; one already gone counts as cut. The owner is
++    /// fenced for good: the topology finds the device anew.
++    pub fn cut(&mut self) -> Result<(), BlockError> {
++        self.fenced = true;
++        if !self.present() {
++            return Ok(());
++        }
++        self.controller
++            .borrow_mut()
++            .device(self.physical.id)?
++            .disable_root()
++    }
++}
+--- a/crates/stela-drivers/src/usb/forwarding.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/forwarding.rs	2026-12-26 03:11:00
+@@ -18,7 +18,9 @@
+ mod configuration;
+ mod descriptors;
+ mod isochronous;
++mod stepped;
+ mod transfer;
++pub use stepped::Step;
+ 
+ /// A request identity belongs to one owner and is never reused in its lifetime.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+@@ -89,6 +91,8 @@
+     completed: Vec<Completion>,
+     iso_requests: BTreeMap<Request, isochronous::IsoRequest>,
+     iso_spare: Vec<DmaBuffer>,
++    /// Only the last packet of an ISO request interrupts ([`Self::batch_isochronous`]).
++    iso_batched: bool,
+     fenced: bool,
+ }
+ 
+@@ -115,18 +119,29 @@
+             completed: Vec::new(),
+             iso_requests: BTreeMap::new(),
+             iso_spare: Vec::new(),
++            iso_batched: false,
+             fenced: false,
+         })
+     }
+     pub fn descriptors(&self) -> &xhci::Device {
+         &self.physical
+     }
++    /// Whether the device is still the one claimed, on its port.
++    pub fn present(&self) -> bool {
++        self.validate_identity().is_ok()
++    }
+     pub fn configuration(&self) -> Option<u8> {
+         (!self.fenced).then_some(self.configuration)
+     }
+     pub fn fenced(&self) -> bool {
+         self.fenced
+     }
++    /// Let only the last packet of each later ISO request interrupt: the
++    /// others still post their events. A high-speed endpoint served each
++    /// microframe would interrupt 8000 times a second otherwise.
++    pub fn batch_isochronous(&mut self) {
++        self.iso_batched = true;
++    }
+     fn validate_identity(&self) -> Result<(), BlockError> {
+         self.controller
+             .borrow()
+@@ -147,6 +162,15 @@
+     /// must use configure/set_interface/clear_halt so physical and host contexts
+     /// cannot diverge. SET_ADDRESS and hub operations remain topology-owned.
+     pub fn control(&mut self, request: [u8; 8], out: &[u8]) -> Result<Vec<u8>, BlockError> {
++        self.admit_control(request, out)?;
++        self.controller
++            .borrow_mut()
++            .device(self.physical.id)?
++            .control(request, out)
++    }
++
++    /// The checks of [`Self::control`], before anything is sent.
++    fn admit_control(&mut self, request: [u8; 8], out: &[u8]) -> Result<(), BlockError> {
+         self.ready()?;
+         let kind = request[0] & 0x60;
+         let recipient = request[0] & 0x1f;
+@@ -192,10 +216,7 @@
+                 "invalid forwarded control data extent",
+             ));
+         }
+-        self.controller
+-            .borrow_mut()
+-            .device(self.physical.id)?
+-            .control(request, out)
++        Ok(())
+     }
+ 
+     pub fn clear_halt(&mut self, address: u8) -> Result<(), BlockError> {
+--- a/crates/stela-drivers/src/usb/xhci/bind.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/xhci/bind.rs	2026-12-26 03:11:00
+@@ -1,5 +1,6 @@
+ //! Binding each interface of a configured device to its class driver.
+ use super::*;
++use crate::usb::camera;
+ 
+ /// The advertised audio alternates and controls a bound function leaves
+ /// out, one unused entry each, so the boot reports every one once.
+@@ -42,6 +43,14 @@
+ pub(crate) const NO_MASS_STORAGE: &str =
+     "mass storage, kept unused and not started: this controller was started for no disk";
+ 
++/// Whether `device` is the built-in camera of a boot that lends it to the
++/// guest: no class driver claims or configures it, its sensor interface
++/// included.
++fn reserved_camera(controller: &Controller, device: &Device) -> bool {
++    camera::ENABLED.load(core::sync::atomic::Ordering::Relaxed)
++        && camera::is_camera(device, controller.on_root(device.id))
++}
++
+ /// Binds every interface of `device` a driver here takes: one
+ /// configuration, its endpoints configured together. A Bulk-Only disk is
+ /// discovered after its settle time, waited for here.
+@@ -78,6 +87,12 @@
+         ));
+         return;
+     }
++    if reserved_camera(&shared.borrow(), &device) {
++        found
++            .unused
++            .push((device.location.clone(), camera::RESERVED));
++        return;
++    }
+     // Said once per device, whichever configuration offers it.
+     if device.offers_tethering() && !shared.borrow().iphone_tethering {
+         found.unused.push((
+@@ -297,6 +312,12 @@
+             device.location.clone(),
+             BlockError::Unsupported("USB bind descriptor slot identity mismatch"),
+         ));
++        return;
++    }
++    if a.with(|c| reserved_camera(c, device)) {
++        found
++            .unused
++            .push((device.location.clone(), camera::RESERVED));
+         return;
+     }
+     match a.with(|c| storage::resume::returning(kept, c, device)) {
+--- a/crates/stela-drivers/src/usb/xhci/identity.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/xhci/identity.rs	2026-12-26 03:43:48
+@@ -314,6 +314,15 @@
+         self.validate_id(id).map(|_| ())
+     }
+ 
++    /// Whether the device is on a root port, behind no hub.
++    pub(in crate::usb) fn on_root(&self, id: SlotId) -> bool {
++        self.validate_id(id).is_ok_and(|slot| {
++            self.slots[usize::from(slot)]
++                .as_ref()
++                .is_some_and(|state| state.attachment.tier == 0)
++        })
++    }
++
+     /// Borrow operations for this exact device. Validation is pure and occurs
+     /// before any MMIO, DMA, completion drain or endpoint mutation. The mutable
+     /// controller borrow prevents topology mutation while this access is live.
+@@ -629,6 +638,22 @@
+             .submit_iso_scheduled_owned(slot, dci, buffer, length, schedule)
+     }
+ 
++    /// [`Self::submit_iso_scheduled`], whose completion event interrupts the
++    /// host only with `interrupt` (BEI, xHCI 6.4.1.3); it is posted anyway.
++    pub fn submit_iso_interrupting(
++        &mut self,
++        dci: u8,
++        buffer: u64,
++        length: usize,
++        schedule: IsoSchedule,
++        interrupt: bool,
++    ) -> Result<IsoTransfer, BlockError> {
++        let slot = self.slot()?;
++        self.controller.iso_interrupts(slot, dci, interrupt)?;
++        self.controller
++            .submit_iso_scheduled_owned(slot, dci, buffer, length, schedule)
++    }
++
+     pub fn completed_iso(
+         &mut self,
+         ticket: &IsoTransfer,
+@@ -709,6 +734,30 @@
+         }
+         self.controller
+             .abort_operation(operation, BlockError::Unsupported(STOPPED))
++    }
++
++    /// Turn the root port of a device behind no hub off with one register
++    /// write, whatever its endpoints and the command ring are doing: the
++    /// device hears no more of the bus and suspends. The port is reported
++    /// changed, so the next topology poll retires the device and resets it.
++    pub(in crate::usb) fn disable_root(&mut self) -> Result<(), BlockError> {
++        let c = &mut *self.controller;
++        if !c.on_root(self.id) {
++            return Err(BlockError::Unsupported("USB device behind a hub"));
++        }
++        let port = c.slot(self.id.hardware_slot())?.attachment.root_port;
++        c.write_port(port, PED);
++        let at = c.port_offset(port);
++        if c.registers.read32(at) & PED != 0 {
++            return Err(BlockError::Protocol("xHCI root port stays enabled"));
++        }
++        // Software's own disable posts no event.
++        c.pending.push(Event {
++            parameter: u64::from(port) << 24,
++            status: SUCCESS << 24,
++            control: reset::PORT_STATUS_CHANGE << 10,
++        });
++        Ok(())
+     }
+ 
+     /// Quarantine this generation without asserting that DMA has stopped.
+--- a/crates/stela-drivers/src/usb/xhci/iso.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/xhci/iso.rs	2026-12-26 03:08:44
+@@ -16,6 +16,8 @@
+ const ISO_BUFFER_OVERRUN: u32 = 31;
+ const EVENT_DATA: u32 = 1 << 2;
+ const SIA: u32 = 1 << 31;
++/// Block Event Interrupt: the TD's event is posted without an interrupt.
++const BEI: u32 = 1 << 9;
+ const FRAMES: u32 = 2048;
+ const MICROFRAMES: u32 = FRAMES * 8;
+ const CFC_DELAY: u32 = 10;
+@@ -218,6 +220,8 @@
+     /// their own events.
+     skip: bool,
+     recovery: bool,
++    /// The TDs queued next complete without an interrupt.
++    quiet: bool,
+ }
+ impl Queue {
+     pub fn new(recipe: Recipe) -> Self {
+@@ -227,6 +231,7 @@
+             next: None,
+             skip: false,
+             recovery: false,
++            quiet: false,
+         }
+     }
+     pub(super) fn requires_cancellation(&self) -> bool {
+@@ -426,6 +431,22 @@
+ }
+ 
+ impl Controller {
++    /// Whether the TDs queued next on the endpoint interrupt the host.
++    pub(super) fn iso_interrupts(
++        &mut self,
++        slot: u8,
++        dci: u8,
++        interrupts: bool,
++    ) -> Result<(), BlockError> {
++        self.slot(slot)?
++            .endpoints
++            .get_mut(usize::from(dci))
++            .and_then(|endpoint| endpoint.as_mut()?.iso.as_mut())
++            .ok_or(BlockError::Unsupported("endpoint is not isochronous"))?
++            .quiet = !interrupts;
++        Ok(())
++    }
++
+     pub(super) fn cancel_native_iso(&mut self, ticket: &IsoTransfer) -> Result<(), BlockError> {
+         let slot = self.validate_id(ticket.device_id())?;
+         let valid = self.slots[usize::from(slot)]
+@@ -659,7 +680,7 @@
+             .active
+             .try_reserve(1)
+             .map_err(|_| BlockError::NoDmaMemory)?;
+-        let control = trb_control(queue.recipe, length, frame);
++        let control = trb_control(queue.recipe, length, frame) | if queue.quiet { BEI } else { 0 };
+         // Reserve identity before DMA publication. One TRB is a complete TD;
+         // no intermediate-error event can release a later contributor.
+         queue.active.push(Active {
+--- a/crates/stela-drivers/src/usb/xhci/lifecycle.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/xhci/lifecycle.rs	2026-12-26 03:11:00
+@@ -90,6 +90,16 @@
+     pub fn death(&self) -> Option<super::Death> {
+         self.controller.try_borrow().ok().and_then(|c| c.death)
+     }
++    /// The addressed devices on this controller, as the last poll left them.
++    pub fn inventory(&self) -> &[Device] {
++        &self.devices
++    }
++    /// Whether `id` is on one of the controller's own ports, behind no hub.
++    pub fn on_root(&self, id: SlotId) -> bool {
++        self.controller
++            .try_borrow()
++            .is_ok_and(|controller| controller.on_root(id))
++    }
+     /// Transfer this inventory's unbound Address-state device to the
+     /// forwarding adapter. A failed constructor keeps the exclusive claim:
+     /// neither dropping a handle nor a copied descriptor authorizes rebinding.
+--- a/crates/stela-drivers/src/usb/xhci/transfer/operation.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/xhci/transfer/operation.rs	2026-12-26 03:43:48
+@@ -72,6 +72,14 @@
+     Clear(Cancel, [u8; 8]),
+ }
+ 
++impl Operation {
++    /// Whether EP0 is being recovered after its transfer failed: until then
++    /// the device takes no other work.
++    pub fn recovering(&self) -> bool {
++        matches!(&self.kind, Kind::Control(control) if control.failing.is_some())
++    }
++}
++
+ impl Controller {
+     /// Queue `request` on EP0 and ring its doorbell. EP0 takes one control
+     /// transfer at a time.
+--- a/crates/stela-drivers/src/usb.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb.rs	2026-12-26 03:11:00
+@@ -11,6 +11,7 @@
+ //! attaches ACPI UCSI managers from it.
+ pub mod audio;
+ pub mod bluetooth;
++pub mod camera;
+ pub mod cdc;
+ pub mod descriptor;
+ pub mod ehci;
+--- a/crates/stela-soc/src/dwc3/xhci/slot.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/dwc3/xhci/slot.rs	2026-12-26 03:25:40
+@@ -1289,10 +1289,24 @@
+             return Ok(Some(Step::Done));
+         };
+         self.td(id, dci).scheduled = Some(esit);
+-        let due = self.microframe_time(esit);
++        let batch = self.batched(id, dci, esit);
++        let due = self.microframe_time(batch);
+         Ok((now < due).then_some(Step::Wait(due)))
+     }
+ 
++    /// When a TD due at `esit` is looked at: for an IN endpoint served more
++    /// than once a frame, a camera's, once that frame is over, so its up to
++    /// eight TDs run in one service instead of one in each. Every other
++    /// endpoint keeps its own time.
++    fn batched(&mut self, id: usize, dci: usize, esit: u64) -> u64 {
++        let interval = self.enabled_slot(id).endpoints[dci - 1].interval();
++        if dci % 2 == 1 && interval < 8 {
++            esit - esit % 8 + 8 - interval
++        } else {
++            esit
++        }
++    }
++
+     /// An isochronous packet failed: the TD completes with `code` on its
+     /// current TRB, its other data lost, and the endpoint keeps running.
+     fn isoch_error(&mut self, id: usize, dci: usize, code: u32) -> Result<Step> {
+@@ -1314,7 +1328,8 @@
+             slot.endpoints[dci - 1].rung = false;
+             return Ok(());
+         };
+-        let due = self.microframe_time(next);
++        let batch = self.batched(id, dci, next);
++        let due = self.microframe_time(batch);
+         let endpoint = &mut self.enabled_slot(id).endpoints[dci - 1];
+         if now < due {
+             endpoint.waiting = true;
+--- a/crates/stela-soc/src/dwc3/xhci/tests.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/dwc3/xhci/tests.rs	2026-12-26 03:53:05
+@@ -959,6 +959,120 @@
+     assert_eq!(b.event()[0], (RING + 32) as u32);
+ }
+ 
++/// `count` isochronous IN transfers of one microframe each on endpoint 1
++/// of `function`, whose endpoint takes `burst` + 1 packets of `packet`
++/// bytes each microframe: every transfer's completion code and bytes. None
++/// of a frame's transfers runs before the frame's last microframe.
++pub(crate) fn iso_in(
++    function: &mut dyn Function,
++    packet: u32,
++    burst: u32,
++    count: u64,
++) -> alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)> {
++    const RING: u64 = RAM + 0xa000;
++    const DATA: u64 = RAM + 0x20_0000;
++    let mut b = enumerated();
++    let length = packet * (burst + 1);
++    b.put_context(INPUT, [0, 1 | 1 << 3, 0, 0, 0, 0, 0, 0]);
++    b.put_context(INPUT + 0x20, [3 << 27, 1 << 16, 0, 0, 0, 0, 0, 0]);
++    b.put_context(
++        INPUT + 0x20 * 4,
++        [
++            0,
++            5 << 3 | burst << 8 | packet << 16,
++            RING as u32 | 1,
++            (RING >> 32) as u32,
++            length,
++            0,
++            0,
++            0,
++        ],
++    );
++    let drop = b.command([0, 0, 0, STOP_ENDPOINT << 10 | 3 << 16 | 1 << 24 | CYCLE]);
++    assert_eq!(drop[2] >> 24, SUCCESS);
++    b.put_context(INPUT, [1 << 3, 1 | 1 << 3, 0, 0, 0, 0, 0, 0]);
++    let e = b.command([
++        INPUT as u32,
++        (INPUT >> 32) as u32,
++        0,
++        CONFIGURE_ENDPOINT << 10 | 1 << 24 | CYCLE,
++    ]);
++    assert_eq!(e[2] >> 24, SUCCESS);
++    let mut memory = Split {
++        ram: &mut b.ram,
++        base: DATA,
++        data: alloc::vec![0; (count * 0x1000) as usize],
++    };
++    for n in 0..count {
++        let at = DATA + n * 0x1000;
++        trb(
++            memory.ram,
++            RING + 16 * n,
++            [
++                at as u32,
++                (at >> 32) as u32,
++                length,
++                5 << 10 | 12 << 20 | TRB_IOC | TRB_ISP | CYCLE | if n == 0 { 0 } else { 1 << 31 },
++            ],
++        );
++    }
++    let frame = 8 * MICROFRAME;
++    b.now = 10 * frame;
++    wr(&mut b.x, DOORBELLS + 4, 3);
++    let mut run = |x: &mut Xhci, now: u64| {
++        let mut dart = Dart::new(16, None);
++        let mut latch = InterruptLatch::new();
++        let mut access = Access::new(0, now, &mut latch);
++        dart.write(0xc00, Width::Word, 1, &mut access).unwrap();
++        dart.write(0x1000, Width::Word, 6, &mut access).unwrap();
++        let mut port = Port {
++            iommu: &mut dart,
++            stream: 0,
++            memory: &mut memory,
++            access: &mut access,
++        };
++        x.service(&mut port, Some(&mut *function)).unwrap();
++    };
++    run(&mut b.x, b.now);
++    let due = 12 * frame + 7 * MICROFRAME;
++    assert_eq!(b.x.deadline(None), Some(due));
++    run(&mut b.x, due - 1);
++    assert_eq!(b.x.deadline(None), Some(due));
++    run(&mut b.x, due);
++    let data = core::mem::take(&mut memory.data);
++    (0..count)
++        .map(|n| {
++            let e = b.event();
++            assert_eq!(e[0], (RING + 16 * n) as u32);
++            let bytes = (length - (e[2] & 0xff_ffff)) as usize;
++            let at = (n * 0x1000) as usize;
++            (e[2] >> 24, data[at..at + bytes].to_vec())
++        })
++        .collect()
++}
++
++/// The fixture's memory with a data area beside it.
++struct Split<'a> {
++    ram: &'a mut Ram,
++    base: u64,
++    data: alloc::vec::Vec<u8>,
++}
++
++impl Memory for Split<'_> {
++    fn read(&mut self, physical: u64, buffer: &mut [u8]) -> bool {
++        self.ram.read(physical, buffer)
++    }
++    fn write(&mut self, physical: u64, data: &[u8]) -> bool {
++        match physical.checked_sub(self.base) {
++            Some(at) if at as usize + data.len() <= self.data.len() => {
++                self.data[at as usize..at as usize + data.len()].copy_from_slice(data);
++                true
++            }
++            _ => self.ram.write(physical, data),
++        }
++    }
++}
++
+ pub(crate) mod host {
+     use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
+     use core::cell::RefCell;
+@@ -1012,6 +1126,12 @@
+         pub function: F,
+         arena: Arena,
+         now: u64,
++        plugged: bool,
++        /// Commands wait for [`Bench::pass`], or for a driver that spins on
++        /// them, as hardware takes its time.
++        pub slow_commands: bool,
++        /// Register reads a waiting command has seen.
++        waiting: Option<u32>,
+     }
+ 
+     impl<F: Function> Model<F> {
+@@ -1029,7 +1149,7 @@
+             };
+             // The cable stays plugged in across a controller reset, as the
+             // machine keeps it (`attach_host_function` each service).
+-            self.xhci.attach(Some(Usb2Speed::High));
++            self.xhci.attach(self.plugged.then_some(Usb2Speed::High));
+             self.function.set_time(self.now);
+             self.xhci
+                 .service(&mut port, Some(&mut self.function))
+@@ -1045,7 +1165,10 @@
+             let mut model = self.0.borrow_mut();
+             // One microframe per access, so periodic endpoints come due.
+             model.now += 3000;
+-            model.service();
++            model.waiting = model.waiting.map(|n| n + 1).filter(|&n| n < 1000);
++            if model.waiting.is_none() {
++                model.service();
++            }
+             let now = model.now;
+             model.xhci.read(offset as u64, 4, now).unwrap() as u32
+         }
+@@ -1056,7 +1179,12 @@
+                 .xhci
+                 .write(offset as u64, 4, u64::from(value), now)
+                 .unwrap();
+-            model.service();
++            if model.slow_commands && offset as u64 == super::DOORBELLS {
++                model.waiting.get_or_insert(0);
++            }
++            if model.waiting.is_none() {
++                model.service();
++            }
+         }
+         fn write64(&mut self, offset: usize, value: u64) {
+             let mut model = self.0.borrow_mut();
+@@ -1094,6 +1222,33 @@
+         _backing: Vec<u64>,
+     }
+ 
++    impl<F: Function> Bench<F> {
++        /// The driver's DMA memory.
++        pub(crate) fn dma(&mut self) -> &mut RegionAllocator {
++            &mut self.dma
++        }
++
++        /// Let `ticks` of the model's 24 MHz clock pass.
++        pub(crate) fn pass(&mut self, ticks: u64) {
++            let mut model = self.model.borrow_mut();
++            model.now += ticks;
++            model.waiting = None;
++            model.service();
++        }
++
++        /// Whether the root port is enabled.
++        pub(crate) fn enabled(&self) -> bool {
++            self.model.borrow().xhci.ports[0].enabled()
++        }
++
++        /// Pull the device's cable, or plug it in.
++        pub(crate) fn plug(&mut self, plugged: bool) {
++            let mut model = self.model.borrow_mut();
++            model.plugged = plugged;
++            model.service();
++        }
++    }
++
+     /// The model with `function` cabled to its USB2 port at high speed.
+     pub(crate) fn bench<F>(function: F) -> Bench<F> {
+         let mut backing: Vec<u64> = vec![0; 4 << 20 >> 3];
+@@ -1105,6 +1260,9 @@
+             function,
+             arena: Arena { start, end },
+             now: 0,
++            plugged: true,
++            slow_commands: false,
++            waiting: None,
+         }));
+         Bench {
+             model,
+--- a/crates/stela-soc/src/machine/tests/audio.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/machine/tests/audio.rs	2026-12-26 03:12:37
+@@ -37,6 +37,7 @@
+         bluetooth: bluetooth.then(Hci::new),
+         disks: Vec::new(),
+         audio: audio.then(Audio::new),
++        camera: None,
+         touch_dropped: 0,
+     }
+ }
+--- a/crates/stela-soc/src/machine/tests/trackpad.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/machine/tests/trackpad.rs	2026-12-26 03:12:37
+@@ -34,6 +34,7 @@
+         bluetooth: bluetooth.then(Hci::new),
+         disks: Vec::new(),
+         audio: None,
++        camera: None,
+         touch_dropped: 0,
+     }
+ }
+--- a/crates/stela-soc/src/machine/usb.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/machine/usb.rs	2026-12-26 03:46:00
+@@ -175,6 +175,7 @@
+             system_control,
+             trackpad,
+             audio,
++            camera,
+         } = cables;
+         // An address that is not a usable unicast one, as a Wi-Fi chip
+         // whose firmware has not named its own yet has, places no USB
+@@ -195,6 +196,8 @@
+         if 1 + extras + disks.len() > hub::MAX_PORTS {
+             return Err(refuse!("the native hub has seven ports"));
+         }
++        // The camera takes a port nothing else wants, or none.
++        let camera = camera.filter(|_| 1 + extras + disks.len() < hub::MAX_PORTS);
+         let network = network
+             .map(|mac| Ecm::with_model(mac, crate::usb::ecm::Model::Ncm))
+             .transpose()?;
+@@ -220,6 +223,7 @@
+             bluetooth: bluetooth.map(|kind| bluetooth_function(kind, self.ecid)),
+             disks,
+             audio: audio.then(Audio::new),
++            camera,
+             touch_dropped: 0,
+         };
+         master.peripheral = Some(Hub::new(attachments, "0001")?);
+@@ -255,6 +259,20 @@
+         }
+         self.usb_network()?.deliver_owned(frame);
+         Ok(())
++    }
++
++    /// The guest's end of the host's camera; `None` when it is not cabled.
++    pub fn usb_camera(&mut self) -> Option<&mut crate::usb::camera::Camera> {
++        self.usb_masters.iter_mut().find_map(|master| {
++            let hub = master.peripheral.as_mut()?;
++            // Its port is the last ([`super::Attachments`]).
++            let carried = hub.enabled(hub::Ports::count(&hub.ports) as u8);
++            let camera = hub.ports.camera.as_mut()?;
++            if !carried {
++                camera.cut();
++            }
++            Some(camera)
++        })
+     }
+ 
+     fn usb_audio(&mut self) -> Option<&mut Audio> {
+--- a/crates/stela-soc/src/machine.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/machine.rs	2026-12-26 03:12:37
+@@ -416,6 +416,10 @@
+     /// last port, after the trackpad, so every other function keeps the
+     /// port it has without it (`--audio`).
+     pub audio: bool,
++    /// The host's built-in camera (`crate::usb::camera`), on the hub's last
++    /// port, after the speaker; left out when every port is taken, before
++    /// which it never comes (`--camera`).
++    pub camera: Option<crate::usb::camera::Camera>,
+ }
+ 
+ /// The USB Bluetooth controller on the native hub.
+@@ -467,18 +471,25 @@
+     bluetooth: Option<Hci>,
+     disks: Vec<MassStorage>,
+     audio: Option<Audio>,
++    /// The host's camera, behind them all.
++    camera: Option<crate::usb::camera::Camera>,
+     /// Touch frames that came with no trackpad to take them.
+     touch_dropped: u64,
+ }
+ 
+ impl Attachments {
+-    /// The trackpad's port, from 0: the last but the speaker's.
++    /// The trackpad's port, from 0: the last but the speaker's and the
++    /// camera's.
+     fn trackpad_port(&self) -> Option<usize> {
+         use hub::Ports;
+         self.has_trackpad()
+-            .then(|| self.count() - 1 - usize::from(self.audio.is_some()))
++            .then(|| self.count() - 1 - self.behind_trackpad())
+     }
+ 
++    fn behind_trackpad(&self) -> usize {
++        usize::from(self.audio.is_some()) + usize::from(self.camera.is_some())
++    }
++
+     /// Whether a trackpad is cabled.
+     #[cfg(any(feature = "trackpad", test))]
+     fn has_trackpad(&self) -> bool {
+@@ -509,7 +520,16 @@
+             + usize::from(self.bluetooth.is_some())
+             + self.disks.len()
+             + usize::from(self.audio.is_some())
++            + usize::from(self.camera.is_some())
+     }
++    fn attached(&self, port: usize) -> bool {
++        // Every other function stays cabled; the camera, on the last port,
++        // can leave.
++        match &self.camera {
++            Some(camera) if port + 1 == self.count() => camera.attached(),
++            _ => true,
++        }
++    }
+     fn speed(&self, port: usize) -> Speed {
+         // The keyboard and pointer and the trackpad are full-speed HID
+         // functions behind the hub's transaction translator; the speaker
+@@ -530,12 +550,14 @@
+         let bluetooth = self.bluetooth.iter_mut().map(|f| f as &mut dyn Function);
+         let disks = self.disks.iter_mut().map(|f| f as &mut dyn Function);
+         let audio = self.audio.iter_mut().map(|f| f as &mut dyn Function);
++        let camera = self.camera.iter_mut().map(|f| f as &mut dyn Function);
+         let mut functions = input
+             .chain(network)
+             .chain(bluetooth)
+             .chain(disks)
+             .chain(trackpad)
+-            .chain(audio);
++            .chain(audio)
++            .chain(camera);
+         functions.nth(port).expect("a port of the hub's count")
+     }
+     fn function_ref(&self, port: usize) -> &dyn Function {
+@@ -548,12 +570,14 @@
+         let bluetooth = self.bluetooth.iter().map(|f| f as &dyn Function);
+         let disks = self.disks.iter().map(|f| f as &dyn Function);
+         let audio = self.audio.iter().map(|f| f as &dyn Function);
++        let camera = self.camera.iter().map(|f| f as &dyn Function);
+         let mut functions = input
+             .chain(network)
+             .chain(bluetooth)
+             .chain(disks)
+             .chain(trackpad)
+-            .chain(audio);
++            .chain(audio)
++            .chain(camera);
+         functions.nth(port).expect("a port of the hub's count")
+     }
+ }
+@@ -1492,7 +1516,12 @@
+         self.usb_masters
+             .iter_mut()
+             .fold(core::mem::take(&mut self.frame_presented), |due, master| {
+-                master.session.take_due() | due
++                let camera = master
++                    .peripheral
++                    .as_ref()
++                    .and_then(|hub| hub.ports.camera.as_ref())
++                    .is_some_and(|camera| camera.due());
++                master.session.take_due() | due | camera
+             })
+     }
+ 
+--- a/crates/stela-soc/src/usb/camera/tests.rs	1969-12-31 18:00:00
++++ b/crates/stela-soc/src/usb/camera/tests.rs	2026-12-26 04:09:34
+@@ -0,0 +1,763 @@
++//! The whole path with a simulated camera: a UVC device on Stela's modelled
++//! xHCI, run by the host's own xHCI driver and claimed by the host's camera
++//! owner, whose guest end is driven packet by packet as a controller would.
++use super::*;
++use crate::{
++    dwc3::xhci::tests::{host as bench, iso_in},
++    usb::control::{
++        Control, Descriptors, Outcome, Requests, configuration, tests::setup,
++    },
++};
++use alloc::{string::String, vec};
++
++const VIDEO: u8 = 0x81;
++const INFRARED: u8 = 0x82;
++const STATUS: u8 = 0x87;
++/// 3 x 1020 bytes, as the sibling 30c9:0052's largest setting.
++const PAYLOAD: usize = 3060;
++
++#[derive(Default)]
++struct Film {
++    /// Each microframe's payload, or a transaction error.
++    packets: VecDeque<Result<Vec<u8>, ()>>,
++    sent: usize,
++    alternate: u8,
++    infrared: u8,
++    status: Option<Vec<u8>>,
++    status_stalled: bool,
++    /// Every request that changes the device, in order.
++    log: Vec<(u8, u8, u16, u16)>,
++    probe: Vec<u8>,
++    refuse_interface: bool,
++    /// Endpoint 0 takes requests and answers none.
++    mute: bool,
++}
++
++impl Film {
++    /// Whether the camera's lamp is lit.
++    fn lamp(&self) -> bool {
++        self.alternate != 0 || self.infrared != 0
++    }
++}
++
++/// The simulated camera.
++struct Uvc {
++    control: Control,
++    film: Film,
++    bus_reset: u32,
++}
++
++fn parts() -> Vec<Vec<u8>> {
++    vec![
++        vec![8, 11, 0, 2, 14, 3, 0, 0],
++        vec![9, 4, 0, 0, 1, 14, 1, 0, 0],
++        vec![13, 0x24, 1, 0x10, 1, 0, 0, 0, 0, 0, 0, 1, 1],
++        vec![17, 0x24, 2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0],
++        vec![11, 0x24, 5, 2, 1, 0, 0, 2, 0, 0, 0],
++        vec![9, 0x24, 6, 4, 0, 0, 0, 0, 0],
++        vec![7, 5, STATUS, 3, 16, 0, 1],
++        vec![9, 4, 1, 0, 0, 14, 2, 0, 0],
++        vec![9, 4, 1, 1, 1, 14, 2, 0, 0],
++        vec![7, 5, VIDEO, 5, 192, 0, 1],
++        vec![9, 4, 1, 2, 1, 14, 2, 0, 0],
++        vec![7, 5, VIDEO, 5, 0xfc, 0x13, 1],
++        vec![9, 4, 2, 0, 0, 14, 2, 0, 0],
++        vec![9, 4, 2, 1, 1, 14, 2, 0, 0],
++        vec![7, 5, INFRARED, 5, 0x80, 0x0a, 1],
++        vec![9, 4, 3, 0, 0, 0xfe, 1, 1, 0],
++    ]
++}
++
++impl Uvc {
++    fn new() -> Self {
++        let parts = parts();
++        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
++        Self {
++            control: Control::new(Descriptors {
++                device: [
++                    18, 1, 1, 2, 0xef, 2, 1, 64, 0xc9, 0x30, 0xf7, 0, 0x20, 0x10, 3, 1, 2, 1,
++                ],
++                configuration: configuration(1, 500, &parts),
++                other_speed: None,
++                strings: vec![
++                    String::from("Integrated Camera"),
++                    String::from("0001"),
++                    String::from("Maker"),
++                ],
++            }),
++            film: Film::default(),
++            bus_reset: 0,
++        }
++    }
++}
++
++impl Requests for Film {
++    fn configure(&mut self, value: u8) -> Result<(), Stall> {
++        self.alternate = 0;
++        self.infrared = 0;
++        self.packets.clear();
++        self.log.push((0, 9, u16::from(value), 0));
++        Ok(())
++    }
++    fn request(&mut self, setup: Setup, data: &[u8]) -> Result<Outcome, Stall> {
++        if !setup.device_to_host() {
++            self.log
++                .push((setup.request_type, setup.request, setup.value, setup.index));
++        }
++        match (setup.request_type, setup.request, setup.index) {
++            (1, 11, _) if self.refuse_interface => Err(Stall),
++            (1, 11, 1) => {
++                self.alternate = setup.value as u8;
++                self.packets.clear();
++                self.sent = 0;
++                Ok(Outcome::Done)
++            }
++            (1, 11, 2) => {
++                self.infrared = setup.value as u8;
++                Ok(Outcome::Done)
++            }
++            (2, 1, _) => {
++                self.status_stalled = false;
++                Ok(Outcome::Done)
++            }
++            (0x21, 1, 1) => {
++                self.probe = data.to_vec();
++                Ok(Outcome::Done)
++            }
++            (0xa1, 0x81, 1) => Ok(Outcome::Data(self.probe.clone())),
++            // A control the camera refuses, and why (the Request Error Code).
++            (0xa1, 0x81, 0x200) => Err(Stall),
++            (0xa1, 0x81, 0) => Ok(Outcome::Data(vec![6])),
++            _ => Err(Stall),
++        }
++    }
++}
++
++impl BusPeer for Uvc {
++    fn reset(&mut self) -> Result<()> {
++        self.bus_reset += 1;
++        self.control.reset(&mut self.film)
++    }
++    fn packet(&mut self, endpoint: u8, token: Token, data: &mut [u8]) -> Result<Reply> {
++        let film = &mut self.film;
++        Ok(match endpoint {
++            VIDEO if film.alternate != 0 => match film.packets.front() {
++                None => Reply::Ack(0),
++                Some(Err(())) => {
++                    film.packets.pop_front();
++                    Reply::Stall
++                }
++                Some(Ok(packet)) => {
++                    let mps = if film.alternate == 1 { 192 } else { 1020 };
++                    let n = (packet.len() - film.sent).min(mps).min(data.len());
++                    data[..n].copy_from_slice(&packet[film.sent..film.sent + n]);
++                    film.sent += n;
++                    if n < mps || film.sent >= PAYLOAD {
++                        film.packets.pop_front();
++                        film.sent = 0;
++                    }
++                    Reply::Ack(n)
++                }
++            },
++            INFRARED if film.infrared != 0 => Reply::Ack(0),
++            STATUS if film.status_stalled => Reply::Stall,
++            STATUS => match film.status.take() {
++                Some(bytes) => {
++                    data[..bytes.len()].copy_from_slice(&bytes);
++                    Reply::Ack(bytes.len())
++                }
++                None => Reply::Nak,
++            },
++            0 if film.mute && token == Token::Setup => Reply::Ack(8),
++            0 if film.mute => Reply::Nak,
++            0 => return self.control.packet(token, data, film),
++            _ => Reply::Stall,
++        })
++    }
++}
++
++impl Function for Uvc {
++    fn set_time(&mut self, _: u64) {}
++    fn ready_at(&self, _: u8) -> Option<u64> {
++        Some(0)
++    }
++}
++
++struct Rig {
++    bench: bench::Bench<Uvc>,
++    hosts: Vec<xhci::Host>,
++    camera: host::Camera,
++    guest: Camera,
++    now: u64,
++}
++
++fn rig() -> Rig {
++    // Only the simulated camera's IDs are affected by it, in no other test.
++    host::ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
++    let mut bench = bench::bench(Uvc::new());
++    let found = bench::run(&mut bench);
++    assert!(found.failures.is_empty(), "{:?}", found.failures);
++    // The class drivers leave it alone, unconfigured and dark.
++    assert_eq!(found.unused.len(), 1);
++    assert!(found.inputs.is_empty());
++    let mut hosts = found.hosts;
++    let camera = host::Camera::claim(&mut hosts).unwrap().unwrap();
++    assert!(
++        host::Camera::claim(&mut hosts).unwrap().is_err(),
++        "claimed once"
++    );
++    let guest = Camera::new(camera.device(), camera.plugged().unwrap());
++    let rig = Rig {
++        bench,
++        hosts,
++        camera,
++        guest,
++        now: 0,
++    };
++    assert!(!rig.film(|film| film.lamp() || film.log.iter().any(|r| r.1 == 9 && r.2 != 0)));
++    rig
++}
++
++impl Rig {
++    fn film<T>(&self, look: impl FnOnce(&mut Film) -> T) -> T {
++        look(&mut self.bench.model.borrow_mut().function.film)
++    }
++
++    /// One turn of the host's service, a millisecond after the last.
++    fn turn(&mut self) {
++        self.now += 1000;
++        self.bench.pass(24_000);
++        self.guest.exchange(&mut self.camera, self.now);
++        self.camera
++            .service(&mut self.hosts, self.now, self.bench.dma());
++        self.guest.exchange(&mut self.camera, self.now);
++    }
++
++    fn stop(&mut self) -> bool {
++        self.camera.stop(self.bench.dma())
++    }
++
++    /// Whether the PC's own port still carries the camera.
++    fn enabled(&self) -> bool {
++        self.bench.enabled()
++    }
++
++    fn turns(&mut self, n: usize) {
++        for _ in 0..n {
++            self.turn();
++        }
++    }
++
++    fn token(&mut self, endpoint: u8, token: Token, data: &mut [u8]) -> Reply {
++        for _ in 0..10_000 {
++            match self.guest.packet(endpoint, token, data).unwrap() {
++                Reply::Nak => self.turn(),
++                reply => return reply,
++            }
++        }
++        panic!("no answer");
++    }
++
++    /// A guest's control transfer, retried while it NAKs.
++    fn control(&mut self, setup: [u8; 8], out: &[u8]) -> Result<Vec<u8>, Stall> {
++        assert_eq!(
++            self.token(0, Token::Setup, &mut setup.clone()),
++            Reply::Ack(8)
++        );
++        let length = usize::from(u16::from_le_bytes([setup[6], setup[7]]));
++        let mut data = Vec::new();
++        if setup[0] & 0x80 != 0 {
++            while data.len() < length {
++                let mut packet = [0; EP0_PACKET];
++                match self.token(0, Token::In, &mut packet) {
++                    Reply::Ack(n) => {
++                        data.extend_from_slice(&packet[..n]);
++                        if n < EP0_PACKET {
++                            break;
++                        }
++                    }
++                    _ => return Err(Stall),
++                }
++            }
++            assert_eq!(self.token(0, Token::Out, &mut []), Reply::Ack(0));
++            return Ok(data);
++        }
++        for chunk in out.chunks(EP0_PACKET) {
++            assert_eq!(
++                self.token(0, Token::Out, &mut chunk.to_vec()),
++                Reply::Ack(chunk.len())
++            );
++        }
++        match self.token(0, Token::In, &mut []) {
++            Reply::Ack(0) => Ok(data),
++            _ => Err(Stall),
++        }
++    }
++
++    fn enumerate(&mut self) {
++        self.guest.reset().unwrap();
++        self.control(setup(0, SET_ADDRESS, 7, 0, 0), &[]).unwrap();
++        self.control(setup(0, SET_CONFIGURATION, 1, 0, 0), &[])
++            .unwrap();
++    }
++
++    fn select(&mut self, alternate: u16) -> Result<Vec<u8>, Stall> {
++        self.control(setup(1, SET_INTERFACE, alternate, 1, 0), &[])
++    }
++
++    /// One microframe as the guest's controller collects it, `None` when it
++    /// failed.
++    fn microframe(&mut self) -> Option<Vec<u8>> {
++        let mut bytes = Vec::new();
++        for _ in 0..3 {
++            let mut buffer = [0; 1020];
++            match self.guest.packet(VIDEO, Token::In, &mut buffer).unwrap() {
++                Reply::Ack(n) => {
++                    bytes.extend_from_slice(&buffer[..n]);
++                    if n < 1020 {
++                        break;
++                    }
++                }
++                Reply::Nak => break,
++                Reply::Stall => return None,
++            }
++        }
++        Some(bytes)
++    }
++
++    /// `turns` milliseconds of streaming: what the guest saw but for empty
++    /// microframes.
++    fn watch(&mut self, turns: usize) -> Vec<Option<Vec<u8>>> {
++        let mut seen = Vec::new();
++        for _ in 0..turns {
++            self.turn();
++            for _ in 0..8 {
++                match self.microframe() {
++                    Some(bytes) if bytes.is_empty() => {}
++                    packet => seen.push(packet),
++                }
++            }
++        }
++        seen
++    }
++}
++
++/// Payload `n`, `length` bytes long.
++fn payload(n: u8, length: usize) -> Vec<u8> {
++    let mut bytes = vec![n; length];
++    bytes[0] = 2;
++    bytes[1] = 0x80;
++    bytes
++}
++
++#[test]
++fn the_guest_enumerates_the_camera_s_own_descriptors() {
++    let mut rig = rig();
++    let original = Uvc::new().control.descriptors;
++    rig.guest.reset().unwrap();
++    assert_eq!(
++        rig.control(setup(0x80, GET_DESCRIPTOR, 0x100, 0, 18), &[]),
++        Ok(original.device.to_vec())
++    );
++    // SET_ADDRESS is answered at once: the guest's controller retries a NAK
++    // only a few times, and the host's address stays the host's.
++    let before = rig.film(|film| film.log.len());
++    let mut request = setup(0, SET_ADDRESS, 9, 0, 0);
++    rig.guest.packet(0, Token::Setup, &mut request).unwrap();
++    assert_eq!(rig.guest.packet(0, Token::In, &mut []), Ok(Reply::Ack(0)));
++    assert_eq!(
++        rig.control(setup(0x80, GET_DESCRIPTOR, 0x200, 0, 1024), &[]),
++        Ok(original.configuration)
++    );
++    assert_eq!(
++        rig.control(setup(0x80, GET_DESCRIPTOR, 0x301, 0x409, 255), &[]),
++        Ok(crate::usb::control::string("Integrated Camera"))
++    );
++    assert_eq!(rig.film(|film| film.log.len()), before);
++    // Nothing of its functions before it is configured.
++    assert_eq!(rig.select(2), Err(Stall));
++    rig.control(setup(0, SET_CONFIGURATION, 1, 0, 0), &[])
++        .unwrap();
++    assert_eq!(
++        rig.control(setup(0x80, GET_CONFIGURATION, 0, 0, 1), &[]),
++        Ok(vec![1])
++    );
++    assert!(!rig.film(|film| film.lamp()));
++}
++
++#[test]
++fn controls_travel_both_ways_and_a_refusal_is_a_stall() {
++    let mut rig = rig();
++    rig.enumerate();
++    let probe: Vec<u8> = (0..70).collect();
++    rig.control(setup(0x21, 1, 0x100, 1, 70), &probe).unwrap();
++    assert_eq!(rig.film(|film| film.probe.clone()), probe);
++    assert_eq!(
++        rig.control(setup(0xa1, 0x81, 0x100, 1, 70), &[]),
++        Ok(probe)
++    );
++    // The guest reads why itself: nothing comes between.
++    assert_eq!(rig.control(setup(0xa1, 0x81, 0x200, 0x200, 2), &[]), Err(Stall));
++    assert_eq!(rig.control(setup(0xa1, 0x81, 0x200, 0, 1), &[]), Ok(vec![6]));
++    // A write to an extension unit and to the firmware interface never
++    // reaches the camera.
++    let before = rig.film(|film| film.log.len());
++    assert_eq!(rig.control(setup(0x21, 1, 0x100, 0x400, 1), &[1]), Err(Stall));
++    assert_eq!(rig.control(setup(0x21, 0, 1000, 3, 0), &[]), Err(Stall));
++    assert_eq!(rig.film(|film| film.log.len()), before);
++    assert_eq!(rig.camera.counters().refused, 2);
++}
++
++#[test]
++fn a_stream_starts_and_stops_with_the_guest_s_setting() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    assert!(rig.film(|film| film.lamp()));
++    // A short packet, a whole payload, and lengths that end on a packet
++    // boundary, which need a zero-length packet behind them.
++    let sent: Vec<Vec<u8>> = [100, PAYLOAD, 1020, 2040, 2041, 12]
++        .into_iter()
++        .zip(1..)
++        .map(|(length, n)| payload(n, length))
++        .collect();
++    rig.film(|film| film.packets.extend(sent.iter().cloned().map(Ok)));
++    let seen: Vec<_> = rig.watch(30).into_iter().flatten().collect();
++    assert_eq!(seen, sent);
++    assert_eq!(rig.camera.counters().lost, 0);
++    rig.select(0).unwrap();
++    assert!(!rig.film(|film| film.lamp()));
++    assert!(!rig.camera.streaming() && !rig.guest.streaming());
++    // And again, at the smaller setting.
++    rig.select(1).unwrap();
++    rig.film(|film| film.packets.push_back(Ok(payload(9, 50))));
++    assert!(rig.film(|film| film.lamp()));
++    let seen = rig.watch(30);
++    assert_eq!(seen, [Some(payload(9, 50))]);
++    rig.select(0).unwrap();
++    assert!(!rig.film(|film| film.lamp()));
++}
++
++#[test]
++fn a_dropped_packet_fails_alone() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.film(|film| {
++        film.packets.extend([
++            Ok(payload(1, 500)),
++            Err(()),
++            Ok(payload(2, 500)),
++            Ok(payload(3, PAYLOAD)),
++        ]);
++    });
++    assert_eq!(
++        rig.watch(30),
++        [
++            Some(payload(1, 500)),
++            None,
++            Some(payload(2, 500)),
++            Some(payload(3, PAYLOAD))
++        ]
++    );
++    assert_eq!(rig.camera.counters().lost, 1);
++    assert!(rig.camera.streaming());
++}
++
++#[test]
++fn a_guest_that_falls_behind_loses_pictures_not_memory() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.film(|film| {
++        film.packets
++            .extend((0..1400).map(|n| Ok(payload(n as u8, 300))))
++    });
++    for _ in 0..250 {
++        rig.turn();
++        assert!(rig.guest.queues[&VIDEO].packets.len() <= KEPT_PACKETS);
++    }
++    assert!(rig.guest.overruns() > 0);
++    // What is left begins with a failed transfer.
++    assert_eq!(rig.microframe(), None);
++    assert!(rig.microframe().is_some());
++}
++
++#[test]
++fn a_reset_while_streaming_puts_the_camera_out() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.film(|film| film.packets.extend((0..50).map(|n| Ok(payload(n, 300)))));
++    rig.watch(5);
++    rig.guest.reset().unwrap();
++    rig.turns(3);
++    assert!(!rig.film(|film| film.lamp()));
++    assert!(!rig.camera.streaming());
++    assert_eq!(rig.guest.packet(VIDEO, Token::In, &mut [0; 1020]), Ok(Reply::Stall));
++    // The guest starts over on the same port.
++    assert!(rig.guest.attached());
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.film(|film| film.packets.push_back(Ok(payload(7, 400))));
++    assert_eq!(rig.watch(30), [Some(payload(7, 400))]);
++}
++
++#[test]
++fn a_reset_does_not_wait_for_a_request_under_way() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    let mut request = setup(0xa1, 0x81, 0x100, 1, 70);
++    // The camera answers nothing meanwhile.
++    rig.film(|film| film.mute = true);
++    rig.guest.packet(0, Token::Setup, &mut request).unwrap();
++    rig.turns(5);
++    assert_eq!(rig.guest.packet(0, Token::In, &mut [0; 64]), Ok(Reply::Nak));
++    rig.guest.reset().unwrap();
++    rig.film(|film| film.mute = false);
++    rig.turns(3);
++    assert!(!rig.film(|film| film.lamp()));
++    rig.enumerate();
++}
++
++/// A camera that answers nothing any more cannot be asked to stop: its port
++/// is turned off, and the controllers' poll finds it there anew.
++#[test]
++fn a_camera_that_hangs_while_streaming_is_cut_off_its_port() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.watch(5);
++    rig.film(|film| film.mute = true);
++    rig.guest.reset().unwrap();
++    rig.turns(5);
++    assert!(rig.enabled());
++    assert!(rig.film(|film| film.lamp()));
++    rig.now += 500_000;
++    rig.turns(2);
++    assert!(!rig.enabled() && !rig.guest.attached());
++    rig.film(|film| film.mute = false);
++    rig.poll_hosts(400);
++    rig.turns(700);
++    assert!(rig.guest.attached() && !rig.film(|film| film.lamp()));
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.film(|film| film.packets.push_back(Ok(payload(6, 400))));
++    assert_eq!(rig.watch(30), [Some(payload(6, 400))]);
++}
++
++/// The same at the end: a stop asks once, then turns the port off.
++#[test]
++fn stopping_a_camera_that_hangs_turns_its_port_off() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.watch(5);
++    rig.film(|film| film.mute = true);
++    assert!(rig.stop());
++    assert!(!rig.enabled());
++}
++
++#[test]
++fn a_hub_port_that_loses_its_enable_resets_a_camera_in_use() {
++    let mut rig = rig();
++    rig.guest.cut();
++    assert!(!rig.guest.due());
++    rig.enumerate();
++    rig.turn();
++    rig.select(2).unwrap();
++    rig.guest.cut();
++    assert!(rig.guest.due());
++    rig.turns(3);
++    assert!(!rig.film(|film| film.lamp()) && rig.guest.attached());
++}
++
++#[test]
++fn a_guest_that_stops_reading_does_not_keep_the_camera_on() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    // One that reads, however rarely it is served, keeps it.
++    for _ in 0..20 {
++        rig.now += host::UNREAD_US / 10;
++        rig.watch(1);
++    }
++    rig.turn();
++    assert!(rig.film(|film| film.lamp()));
++    rig.now += host::UNREAD_US;
++    rig.turns(2);
++    assert!(!rig.film(|film| film.lamp()));
++    assert!(!rig.guest.attached());
++}
++
++#[test]
++fn stopping_puts_the_camera_out_for_good() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.watch(5);
++    assert!(rig.stop());
++    assert!(!rig.film(|film| film.lamp()));
++    rig.turns(5);
++    assert!(!rig.guest.attached() && !rig.film(|film| film.lamp()));
++    assert!(rig.stop());
++}
++
++#[test]
++fn a_refused_setting_leaves_the_camera_dark_and_plugs_it_in_again() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.film(|film| film.refuse_interface = true);
++    let mut request = setup(1, SET_INTERFACE, 2, 1, 0);
++    rig.guest.packet(0, Token::Setup, &mut request).unwrap();
++    rig.turns(3);
++    assert!(!rig.guest.attached() && !rig.film(|film| film.lamp()));
++    rig.film(|film| film.refuse_interface = false);
++    rig.turns(600);
++    assert!(rig.guest.attached());
++    rig.enumerate();
++    rig.select(2).unwrap();
++    assert!(rig.film(|film| film.lamp()));
++}
++
++#[test]
++fn a_camera_that_leaves_empties_its_port_and_comes_back() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.watch(5);
++    rig.bench.plug(false);
++    rig.poll_hosts(5);
++    rig.turns(2);
++    assert!(!rig.guest.attached());
++    assert_eq!(rig.guest.packet(0, Token::In, &mut [0; 64]), Ok(Reply::Stall));
++    rig.film(|film| film.alternate = 0);
++    rig.bench.plug(true);
++    rig.poll_hosts(400);
++    rig.turns(700);
++    assert!(rig.guest.attached());
++    assert!(!rig.film(|film| film.lamp()));
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.film(|film| film.packets.push_back(Ok(payload(4, 400))));
++    assert_eq!(rig.watch(30), [Some(payload(4, 400))]);
++}
++
++impl Rig {
++    /// The turns' look at the controllers, until its work is done.
++    fn poll_hosts(&mut self, n: usize) {
++        let provider = stela_drivers::firmware::HandoffProvider::new(None);
++        for _ in 0..n {
++            self.bench.pass(24_000 * 10);
++            for host in &mut self.hosts {
++                let changes = host.poll_after_boot(self.bench.dma(), &provider);
++                assert!(changes.added.inputs.is_empty());
++            }
++        }
++    }
++}
++
++#[test]
++fn the_status_endpoint_reports_halts_and_recovers() {
++    let mut rig = rig();
++    rig.enumerate();
++    assert_eq!(rig.guest.ready_at(STATUS), None);
++    rig.film(|film| film.status = Some(vec![1, 2, 3, 4]));
++    rig.turns(40);
++    assert_eq!(rig.guest.ready_at(STATUS), Some(0));
++    let mut buffer = [0; 16];
++    assert_eq!(
++        rig.guest.packet(STATUS, Token::In, &mut buffer),
++        Ok(Reply::Ack(4))
++    );
++    assert_eq!(buffer[..4], [1, 2, 3, 4]);
++    rig.film(|film| film.status_stalled = true);
++    rig.turns(40);
++    assert_eq!(rig.guest.packet(STATUS, Token::In, &mut buffer), Ok(Reply::Stall));
++    assert_eq!(rig.guest.packet(STATUS, Token::In, &mut buffer), Ok(Reply::Stall));
++    rig.control(setup(2, CLEAR_FEATURE, 0, u16::from(STATUS), 0), &[])
++        .unwrap();
++    rig.film(|film| film.status = Some(vec![5]));
++    rig.turns(40);
++    assert_eq!(
++        rig.guest.packet(STATUS, Token::In, &mut buffer),
++        Ok(Reply::Ack(1))
++    );
++}
++
++/// Both streams at once share the host's eight requests.
++#[test]
++fn the_infrared_stream_runs_beside_the_picture() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.watch(5);
++    rig.control(setup(1, SET_INTERFACE, 1, 2, 0), &[]).unwrap();
++    rig.film(|film| film.packets.push_back(Ok(payload(3, 900))));
++    assert_eq!(rig.watch(40), [Some(payload(3, 900))]);
++    rig.select(0).unwrap();
++    assert!(rig.film(|film| film.lamp()));
++    rig.control(setup(1, SET_INTERFACE, 0, 2, 0), &[]).unwrap();
++    assert!(!rig.film(|film| film.lamp()));
++}
++
++/// The guest's controller model with three transactions a microframe: the
++/// transfers of one frame run together once it is over, each its own
++/// microframe's bytes.
++#[test]
++fn the_guest_s_controller_puts_each_microframe_in_its_own_transfer() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    let packets = [
++        Some(payload(1, PAYLOAD)),
++        Some(payload(2, 1020)),
++        None,
++        Some(payload(3, 2041)),
++    ];
++    let queue = &mut rig.guest.queues.get_mut(&VIDEO).unwrap().packets;
++    queue.clear();
++    queue.extend(packets.iter().cloned());
++    let done = iso_in(&mut rig.guest, 1020, 2, 8);
++    const SUCCESS: u32 = 1;
++    const TRANSACTION: u32 = 4;
++    const SHORT: u32 = 13;
++    assert_eq!(done[0], (SUCCESS, payload(1, PAYLOAD)));
++    assert_eq!(done[1], (SHORT, payload(2, 1020)));
++    assert_eq!(done[2].0, TRANSACTION);
++    assert_eq!(done[3], (SHORT, payload(3, 2041)));
++    for empty in &done[4..] {
++        assert_eq!(*empty, (SHORT, vec![]));
++    }
++}
++
++/// On hardware the recovery of endpoint 0 after a STALL, and a halt's, take
++/// longer than a turn: the picture goes on and nothing is unplugged.
++#[test]
++fn a_refusal_whose_recovery_takes_its_time_is_still_only_a_stall() {
++    let mut rig = rig();
++    rig.enumerate();
++    rig.select(2).unwrap();
++    rig.watch(5);
++    rig.bench.model.borrow_mut().slow_commands = true;
++    for _ in 0..12 {
++        assert_eq!(rig.control(setup(0xa1, 0x81, 0x200, 0x200, 2), &[]), Err(Stall));
++        assert_eq!(rig.control(setup(0xa1, 0x81, 0x200, 0, 1), &[]), Ok(vec![6]));
++        rig.watch(1);
++    }
++    let mut buffer = [0; 16];
++    for _ in 0..3 {
++        rig.film(|film| film.status_stalled = true);
++        rig.turns(40);
++        assert_eq!(rig.guest.packet(STATUS, Token::In, &mut buffer), Ok(Reply::Stall));
++        rig.control(setup(2, CLEAR_FEATURE, 0, u16::from(STATUS), 0), &[])
++            .unwrap();
++        rig.watch(20);
++        assert_eq!(rig.guest.packet(STATUS, Token::In, &mut buffer), Ok(Reply::Nak));
++    }
++    rig.control(setup(1, SET_INTERFACE, 1, 2, 0), &[]).unwrap();
++    rig.film(|film| film.packets.push_back(Ok(payload(3, 900))));
++    assert_eq!(rig.watch(40), [Some(payload(3, 900))]);
++    assert_eq!(rig.camera.counters().recoveries, 0);
++}
+--- a/crates/stela-soc/src/usb/camera.rs	1969-12-31 18:00:00
++++ b/crates/stela-soc/src/usb/camera.rs	2026-12-26 03:43:48
+@@ -0,0 +1,613 @@
++//! The guest's end of the host's built-in camera
++//! (`stela_drivers::usb::camera`, `--camera`): the same device on the native
++//! hub, with its own descriptors byte for byte, so that macOS's USB Video
++//! Class driver runs it and asks for the user's permission as for any
++//! camera.
++//!
++//! A real device answers a bus transaction in microseconds; this one's
++//! answers come from the host's controller between two of the guest's
++//! slices. A control transfer the camera must answer therefore NAKs until
++//! its answer is here, as USB 2.0 8.5.3 lets a slow device do, where the
++//! other functions' [`super::control`] answers at once. SET_ADDRESS, the
++//! device and configuration descriptors and the settings are answered here,
++//! the first since the camera keeps the host's address.
++//!
++//! A stream's packets go out one a microframe in the order they came. An
++//! empty queue answers with a zero-length packet, as a camera between two
++//! pictures does; a packet the host lost fails its transfer alone, by which
++//! the guest's driver knows the picture is damaged. A guest that falls
++//! behind loses whole stretches: the queue is bounded.
++use super::{
++    BusPeer, Function, Reply, Token,
++    control::{
++        CLEAR_FEATURE, CONFIGURATION, DEVICE, ENDPOINT_HALT, EP0_PACKET, GET_CONFIGURATION,
++        GET_DESCRIPTOR, GET_INTERFACE, GET_STATUS, RECIPIENT_DEVICE, RECIPIENT_ENDPOINT,
++        RECIPIENT_INTERFACE, SET_ADDRESS, SET_CONFIGURATION, SET_FEATURE, SET_INTERFACE, STANDARD,
++        Setup, Stall,
++    },
++};
++use crate::Result;
++use alloc::{
++    collections::{BTreeMap, VecDeque},
++    vec::Vec,
++};
++use stela_contracts::refuse;
++use stela_drivers::usb::{
++    camera as host,
++    descriptor::{Endpoint, Interface, interfaces},
++    xhci,
++};
++
++const DEVICE_REMOTE_WAKEUP: u16 = 1;
++const ISOCHRONOUS: u8 = 1;
++/// Packets kept of one stream: 64 ms, at most 1.5 MB.
++const KEPT_PACKETS: usize = 512;
++/// From how many kept packets on those that say nothing are left out, so a
++/// stream that waited catches up (4 ms).
++const CATCH_UP: usize = 32;
++/// How long the port stays empty before the camera is plugged in anew.
++const REPLUG_US: u64 = 500_000;
++/// The largest OUT data stage taken, the host owner's own limit.
++const MAX_OUT: usize = 4096;
++
++/// What a request changes once the camera accepted it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Effect {
++    None,
++    Configured(u8),
++    Selected(u8, u8),
++    Cleared(u8),
++}
++
++enum Stage {
++    Idle,
++    In {
++        data: Vec<u8>,
++        sent: usize,
++        /// The host's wLength.
++        length: usize,
++        done: bool,
++    },
++    Out {
++        setup: [u8; 8],
++        length: usize,
++        data: Vec<u8>,
++    },
++    /// With the camera; every token but a new SETUP NAKs.
++    Waiting {
++        setup: Setup,
++        effect: Effect,
++    },
++    /// The status stage; SET_ADDRESS takes effect after it (9.4.6).
++    Status(Option<u8>),
++    Stalled,
++}
++
++struct Queue {
++    packets: VecDeque<Option<Vec<u8>>>,
++    /// Bytes of the first packet already sent.
++    sent: usize,
++}
++
++pub struct Camera {
++    device: [u8; 18],
++    configuration: Vec<u8>,
++    interfaces: Vec<Interface>,
++    address: u8,
++    configured: u8,
++    /// Each interface's selected setting, while configured.
++    settings: Vec<(u8, u8)>,
++    remote_wakeup: bool,
++    stage: Stage,
++    /// The request with the camera, or the last that was.
++    serial: u64,
++    order: Option<([u8; 8], Vec<u8>)>,
++    reset: bool,
++    queues: BTreeMap<u8, Queue>,
++    events: Vec<host::Event>,
++    halted: Vec<u8>,
++    /// The streams the guest read since the last exchange.
++    read: Vec<u8>,
++    /// The plugging-in the guest sees, `None` while its port is empty.
++    epoch: Option<u64>,
++    unplugged_at: Option<u64>,
++    overruns: u64,
++}
++
++impl Camera {
++    /// The camera `device` as the guest first finds it, plugged in as
++    /// `epoch` ([`host::Camera::plugged`]).
++    pub fn new(device: &xhci::Device, epoch: u64) -> Self {
++        Self {
++            device: device.descriptor,
++            configuration: device.configuration.clone(),
++            interfaces: interfaces(&device.configuration),
++            address: 0,
++            configured: 0,
++            settings: Vec::new(),
++            remote_wakeup: false,
++            stage: Stage::Idle,
++            serial: 0,
++            order: None,
++            reset: false,
++            queues: BTreeMap::new(),
++            events: Vec::new(),
++            halted: Vec::new(),
++            read: Vec::new(),
++            epoch: Some(epoch),
++            unplugged_at: None,
++            overruns: 0,
++        }
++    }
++
++    /// Whether the guest finds the camera on its port.
++    pub fn attached(&self) -> bool {
++        self.epoch.is_some()
++    }
++
++    /// Whether the guest has a streaming setting selected.
++    pub fn streaming(&self) -> bool {
++        !self.queues.is_empty()
++    }
++
++    /// Times the guest fell a whole queue behind.
++    pub fn overruns(&self) -> u64 {
++        self.overruns
++    }
++
++    /// The hub no longer carries the port: it was disabled or lost its power,
++    /// or the hub itself was reset. A camera in use is reset, as one whose
++    /// cable went quiet.
++    pub fn cut(&mut self) {
++        if self.configured != 0 || matches!(self.stage, Stage::Waiting { .. }) {
++            self.default_state();
++            self.reset = true;
++        }
++    }
++
++    /// Whether the guest asked for something the camera must answer.
++    pub fn due(&self) -> bool {
++        self.reset || self.order.is_some()
++    }
++
++    /// Move what each side has for the other; `now` is in microseconds. No
++    /// controller is touched, so this runs under the devices' lock.
++    pub fn exchange(&mut self, camera: &mut host::Camera, now: u64) {
++        self.plug(camera.plugged(), now);
++        if core::mem::take(&mut self.reset) {
++            camera.reset();
++        }
++        if let Some((setup, data)) = self.order.take() {
++            camera.request(self.serial, setup, data);
++        }
++        for endpoint in core::mem::take(&mut self.read) {
++            camera.guest_read(endpoint);
++        }
++        while let Some(answer) = camera.take_answer() {
++            self.answered(answer);
++        }
++        while let Some(packet) = camera.take_packet() {
++            self.stream(packet);
++        }
++        while let Some(event) = camera.take_event() {
++            if self.active(event.endpoint).is_some() {
++                self.events.retain(|e| e.endpoint != event.endpoint);
++                self.events.push(event);
++            }
++        }
++    }
++
++    /// Follow the camera's own plug. A camera that went and came back, or
++    /// was brought back after a failure, leaves the port empty long enough
++    /// for the guest to see it go.
++    fn plug(&mut self, plugged: Option<u64>, now: u64) {
++        if self.epoch == plugged {
++            return;
++        }
++        if self.epoch.take().is_some() {
++            self.default_state();
++            self.reset = false;
++            self.unplugged_at = Some(now);
++        } else if self
++            .unplugged_at
++            .is_none_or(|at| now.wrapping_sub(at) >= REPLUG_US)
++        {
++            self.epoch = plugged;
++        }
++    }
++
++    /// USB 2.0 9.1.1.3, after a bus reset.
++    fn default_state(&mut self) {
++        self.address = 0;
++        self.stage = Stage::Idle;
++        self.order = None;
++        self.remote_wakeup = false;
++        self.configure(0);
++    }
++
++    fn configure(&mut self, value: u8) {
++        self.configured = value;
++        self.settings.clear();
++        if value != 0 {
++            let first = self.interfaces.iter().filter(|i| i.alternate == 0);
++            self.settings.extend(first.map(|i| (i.number, 0)));
++        }
++        self.queues.clear();
++        self.events.clear();
++        self.halted.clear();
++        self.open();
++    }
++
++    /// A queue for each stream the settings carry, and none for the others.
++    fn open(&mut self) {
++        let active: Vec<Endpoint> = self.endpoints().copied().collect();
++        let streams = |address: u8| {
++            active
++                .iter()
++                .any(|e| e.address == address && e.kind() == ISOCHRONOUS && e.is_in())
++        };
++        self.queues.retain(|&address, _| streams(address));
++        for endpoint in active.iter().filter(|e| streams(e.address)) {
++            self.queues.entry(endpoint.address).or_insert(Queue {
++                packets: VecDeque::new(),
++                sent: 0,
++            });
++        }
++        self.events
++            .retain(|event| active.iter().any(|e| e.address == event.endpoint));
++    }
++
++    /// The endpoints of the selected settings.
++    fn endpoints(&self) -> impl Iterator<Item = &Endpoint> {
++        self.interfaces
++            .iter()
++            .filter(|i| self.settings.contains(&(i.number, i.alternate)))
++            .flat_map(|i| &i.endpoints)
++    }
++
++    fn active(&self, address: u8) -> Option<&Endpoint> {
++        self.endpoints().find(|e| e.address == address)
++    }
++
++    fn stream(&mut self, packet: host::Packet) {
++        let Some(queue) = self.queues.get_mut(&packet.endpoint) else {
++            return;
++        };
++        if queue.packets.len() >= CATCH_UP && packet.data.as_deref().is_some_and(says_nothing) {
++            return;
++        }
++        if queue.packets.len() >= KEPT_PACKETS {
++            queue.packets.clear();
++            queue.sent = 0;
++            queue.packets.push_back(None);
++            self.overruns += 1;
++        }
++        queue.packets.push_back(packet.data);
++    }
++
++    fn answered(&mut self, answer: host::Answer) {
++        let Stage::Waiting { setup, effect } = self.stage else {
++            return;
++        };
++        if answer.serial != self.serial {
++            return;
++        }
++        let Some(data) = answer.data else {
++            self.stage = Stage::Stalled;
++            return;
++        };
++        match effect {
++            Effect::None => {}
++            Effect::Configured(value) => self.configure(value),
++            Effect::Selected(number, alternate) => {
++                let of: Vec<u8> = self
++                    .interfaces
++                    .iter()
++                    .filter(|i| i.number == number)
++                    .flat_map(|i| &i.endpoints)
++                    .map(|e| e.address)
++                    .collect();
++                self.queues.retain(|address, _| !of.contains(address));
++                self.halted.retain(|address| !of.contains(address));
++                for setting in self.settings.iter_mut().filter(|s| s.0 == number) {
++                    setting.1 = alternate;
++                }
++                self.open();
++            }
++            Effect::Cleared(address) => {
++                self.halted.retain(|&halted| halted != address);
++                self.events.retain(|e| e.endpoint != address);
++            }
++        }
++        self.stage = if setup.device_to_host() {
++            data_in(data, setup.length)
++        } else {
++            Stage::Status(None)
++        };
++    }
++
++    fn setup(&mut self, bytes: [u8; 8]) {
++        let setup = Setup::parse(bytes);
++        // A new SETUP ends whatever the last one was waiting for (8.5.3.4).
++        self.order = None;
++        self.stage = if !setup.device_to_host() && setup.length != 0 {
++            Stage::Out {
++                setup: bytes,
++                length: usize::from(setup.length),
++                data: Vec::new(),
++            }
++        } else {
++            match self.local(setup) {
++                Some(Ok((data, address))) if setup.device_to_host() => {
++                    debug_assert!(address.is_none());
++                    data_in(data, setup.length)
++                }
++                Some(Ok((_, address))) => Stage::Status(address),
++                Some(Err(Stall)) => Stage::Stalled,
++                None => self.ask(bytes, Vec::new()),
++            }
++        };
++    }
++
++    /// Hand a request to the camera.
++    fn ask(&mut self, bytes: [u8; 8], data: Vec<u8>) -> Stage {
++        let setup = Setup::parse(bytes);
++        let effect = match (
++            setup.kind(),
++            setup.recipient(),
++            setup.request,
++            setup.device_to_host(),
++        ) {
++            (STANDARD, RECIPIENT_DEVICE, SET_CONFIGURATION, false) => {
++                Effect::Configured(setup.value as u8)
++            }
++            (STANDARD, RECIPIENT_INTERFACE, SET_INTERFACE, false) => {
++                Effect::Selected(setup.index as u8, setup.value as u8)
++            }
++            (STANDARD, RECIPIENT_ENDPOINT, CLEAR_FEATURE, false) => {
++                Effect::Cleared(setup.index as u8)
++            }
++            _ => Effect::None,
++        };
++        self.serial += 1;
++        self.order = Some((bytes, data));
++        Stage::Waiting { setup, effect }
++    }
++
++    /// The requests answered here: their IN data, or the address to take
++    /// after the status stage. `None` for the camera's.
++    #[allow(clippy::type_complexity, reason = "one local answer, matched once")]
++    fn local(&mut self, setup: Setup) -> Option<Result<(Vec<u8>, Option<u8>), Stall>> {
++        if setup.kind() != STANDARD {
++            // The camera's functions exist only while configured.
++            return (self.configured == 0).then_some(Err(Stall));
++        }
++        let read = setup.device_to_host();
++        let data = |bytes: &[u8]| Some(Ok((bytes.to_vec(), None)));
++        let done = Some(Ok((Vec::new(), None)));
++        let attributes = self.configuration.get(7).copied().unwrap_or(0);
++        match (setup.recipient(), setup.request, read) {
++            (RECIPIENT_DEVICE, SET_ADDRESS, false)
++                if setup.value <= 127 && self.configured == 0 =>
++            {
++                Some(Ok((Vec::new(), Some(setup.value as u8))))
++            }
++            (RECIPIENT_DEVICE, GET_DESCRIPTOR, true) => match setup.value.to_be_bytes() {
++                [DEVICE, 0] => data(&self.device),
++                [CONFIGURATION, 0] => data(&self.configuration),
++                [CONFIGURATION, _] => Some(Err(Stall)),
++                _ => None,
++            },
++            (RECIPIENT_DEVICE, GET_CONFIGURATION, true) => data(&[self.configured]),
++            (RECIPIENT_DEVICE, SET_CONFIGURATION, false) if self.address != 0 => None,
++            (RECIPIENT_DEVICE, GET_STATUS, true) => {
++                data(&[attributes >> 6 & 1 | u8::from(self.remote_wakeup) << 1, 0])
++            }
++            // The camera itself never sleeps here, so it wakes nobody.
++            (RECIPIENT_DEVICE, SET_FEATURE | CLEAR_FEATURE, false)
++                if setup.value == DEVICE_REMOTE_WAKEUP && attributes & 1 << 5 != 0 =>
++            {
++                self.remote_wakeup = setup.request == SET_FEATURE;
++                done
++            }
++            (RECIPIENT_ENDPOINT, GET_STATUS, true) if setup.index & 0x7f == 0 => data(&[0, 0]),
++            (RECIPIENT_ENDPOINT, CLEAR_FEATURE, false) if setup.index & 0x7f == 0 => done,
++            _ if self.configured == 0 => Some(Err(Stall)),
++            (RECIPIENT_INTERFACE, GET_DESCRIPTOR, true) => None,
++            (RECIPIENT_INTERFACE, GET_STATUS, true) => data(&[0, 0]),
++            (RECIPIENT_INTERFACE, GET_INTERFACE, true) => self
++                .settings
++                .iter()
++                .find(|s| u16::from(s.0) == setup.index)
++                .map_or(Some(Err(Stall)), |s| data(&[s.1])),
++            (RECIPIENT_INTERFACE, SET_INTERFACE, false) => None,
++            (RECIPIENT_ENDPOINT, GET_STATUS, true) => {
++                let address = setup.index as u8;
++                match self.active(address) {
++                    Some(_) => data(&[u8::from(self.halted.contains(&address)), 0]),
++                    None => Some(Err(Stall)),
++                }
++            }
++            (RECIPIENT_ENDPOINT, CLEAR_FEATURE, false)
++                if setup.value == ENDPOINT_HALT && self.active(setup.index as u8).is_some() =>
++            {
++                None
++            }
++            _ => Some(Err(Stall)),
++        }
++    }
++
++    fn control(&mut self, token: Token, buffer: &mut [u8]) -> Result<Reply> {
++        if token == Token::Setup {
++            let bytes = <[u8; 8]>::try_from(&*buffer)
++                .map_err(|_| refuse!("a SETUP packet is 8 bytes"))?;
++            self.setup(bytes);
++            return Ok(Reply::Ack(8));
++        }
++        let (reply, next) = match (&mut self.stage, token) {
++            (Stage::Waiting { .. }, _) => return Ok(Reply::Nak),
++            (
++                Stage::In {
++                    data,
++                    sent,
++                    length,
++                    done,
++                },
++                Token::In,
++            ) if !*done => {
++                let n = (data.len() - *sent).min(EP0_PACKET).min(buffer.len());
++                buffer[..n].copy_from_slice(&data[*sent..*sent + n]);
++                *sent += n;
++                *done = n < EP0_PACKET || *sent == *length;
++                return Ok(Reply::Ack(n));
++            }
++            // The guest's status stage, after all or part of the data.
++            (Stage::In { .. }, Token::Out) if buffer.is_empty() => (Reply::Ack(0), Stage::Idle),
++            (Stage::Status(address), Token::In) => {
++                if let Some(address) = *address {
++                    self.address = address;
++                }
++                (Reply::Ack(0), Stage::Idle)
++            }
++            (
++                Stage::Out {
++                    setup,
++                    length,
++                    data,
++                },
++                Token::Out,
++            ) => {
++                data.extend_from_slice(buffer);
++                let n = buffer.len();
++                if data.len() < *length && n == EP0_PACKET && data.len() <= MAX_OUT {
++                    return Ok(Reply::Ack(n));
++                }
++                let (setup, length, data) = (*setup, *length, core::mem::take(data));
++                let class = setup[0] & 0x60 != 0;
++                let next = if class && self.configured != 0 && data.len() == length {
++                    self.ask(setup, data)
++                } else {
++                    // No standard request the camera has carries OUT data.
++                    Stage::Stalled
++                };
++                (Reply::Ack(n), next)
++            }
++            _ => (Reply::Stall, Stage::Stalled),
++        };
++        self.stage = next;
++        Ok(reply)
++    }
++
++    /// One transaction of a stream: up to three carry one microframe's
++    /// bytes, the last of them short unless the endpoint's whole payload
++    /// went (USB 2.0 5.9.2).
++    fn video(&mut self, endpoint: Endpoint, buffer: &mut [u8]) -> Reply {
++        if !self.read.contains(&endpoint.address) {
++            self.read.push(endpoint.address);
++        }
++        let Some(queue) = self.queues.get_mut(&endpoint.address) else {
++            return Reply::Stall;
++        };
++        let packet = usize::from(endpoint.max_packet & 0x7ff);
++        let payload = packet * (usize::from(endpoint.max_packet >> 11 & 3) + 1);
++        let Some(front) = queue.packets.front() else {
++            return Reply::Nak;
++        };
++        let Some(data) = front else {
++            queue.packets.pop_front();
++            queue.sent = 0;
++            return Reply::Stall;
++        };
++        let n = (data.len() - queue.sent).min(packet).min(buffer.len());
++        buffer[..n].copy_from_slice(&data[queue.sent..queue.sent + n]);
++        queue.sent += n;
++        if n < packet || queue.sent >= payload {
++            queue.packets.pop_front();
++            queue.sent = 0;
++        }
++        Reply::Ack(n)
++    }
++
++    fn event(&mut self, address: u8, buffer: &mut [u8]) -> Reply {
++        if self.halted.contains(&address) {
++            return Reply::Stall;
++        }
++        let Some(at) = self.events.iter().position(|e| e.endpoint == address) else {
++            return Reply::Nak;
++        };
++        match self.events.remove(at).data {
++            Some(data) => {
++                let n = data.len().min(buffer.len());
++                buffer[..n].copy_from_slice(&data[..n]);
++                Reply::Ack(n)
++            }
++            None => {
++                self.halted.push(address);
++                Reply::Stall
++            }
++        }
++    }
++}
++
++fn data_in(mut data: Vec<u8>, length: u16) -> Stage {
++    data.truncate(usize::from(length));
++    Stage::In {
++        done: length == 0,
++        data,
++        sent: 0,
++        length: usize::from(length),
++    }
++}
++
++/// Whether a payload is a header alone that neither ends a picture nor
++/// reports an error (UVC 1.5 2.4.3.3).
++fn says_nothing(payload: &[u8]) -> bool {
++    const END_OF_FRAME: u8 = 1 << 1;
++    const ERROR: u8 = 1 << 6;
++    matches!(payload, [length, info, ..]
++        if usize::from(*length) == payload.len() && info & (END_OF_FRAME | ERROR) == 0)
++}
++
++impl BusPeer for Camera {
++    fn reset(&mut self) -> Result<()> {
++        self.default_state();
++        self.reset = true;
++        Ok(())
++    }
++
++    fn packet(&mut self, endpoint: u8, token: Token, data: &mut [u8]) -> Result<Reply> {
++        if endpoint & 0xf == 0 {
++            return self.control(token, data);
++        }
++        let Some(endpoint) = self
++            .active(endpoint)
++            .copied()
++            .filter(|e| e.is_in() && token == Token::In)
++        else {
++            return Ok(Reply::Stall);
++        };
++        Ok(match endpoint.kind() {
++            ISOCHRONOUS => self.video(endpoint, data),
++            _ => self.event(endpoint.address, data),
++        })
++    }
++}
++
++impl Function for Camera {
++    fn set_time(&mut self, _now: u64) {}
++
++    fn ready_at(&self, endpoint: u8) -> Option<u64> {
++        let ready = match self.active(endpoint) {
++            Some(e) if e.kind() == ISOCHRONOUS => true,
++            Some(_) => {
++                self.halted.contains(&endpoint)
++                    || self.events.iter().any(|e| e.endpoint == endpoint)
++            }
++            None => true,
++        };
++        ready.then_some(0)
++    }
++}
++
++#[cfg(test)]
++mod tests;
+--- a/crates/stela-soc/src/usb/hub.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/hub.rs	2026-12-26 03:43:48
+@@ -276,6 +276,15 @@
+             .fold(0, |bitmap, (n, _)| bitmap | 1 << (n + 1))
+     }
+ 
++    /// Whether downstream port `port`, from 1, is powered and enabled.
++    pub fn enabled(&self, port: u8) -> bool {
++        let enabled = bit(PORT_CONNECTION) | bit(PORT_ENABLE) | bit(PORT_POWER);
++        usize::from(port)
++            .checked_sub(1)
++            .and_then(|n| self.state.ports.get(n))
++            .is_some_and(|port| port.status & enabled == enabled)
++    }
++
+     /// A port whose function takes transactions: enabled, neither
+     /// suspended nor testing, and for a low- or full-speed function a
+     /// running TT.
+--- a/crates/stela-soc/src/usb.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb.rs	2026-12-26 03:12:37
+@@ -1,6 +1,7 @@
+ //! Native USB bus peers. No guest code execution or translator callbacks.
+ use crate::Result;
+ pub mod audio;
++pub mod camera;
+ pub mod control;
+ pub mod ecm;
+ pub mod hci;

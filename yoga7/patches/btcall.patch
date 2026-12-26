@@ -1,0 +1,3080 @@
+--- a/crates/stela-boot/src/engine/bluetooth.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine/bluetooth.rs	2026-12-26 03:57:50
+@@ -30,13 +30,17 @@
+ //! processor can hold for longer than a PE's exit may take: while it is
+ //! busy the guest's packets wait here and the controller's in the
+ //! controller, for the next service turn.
++//!
++//! With `--bluetooth-calls` the sound of a call crosses too, each turn, while
++//! the guest has a voice link ([`Calls`]).
+ use super::{output, storage::RestoreRoot};
+-use alloc::{boxed::Box, format, string::String, vec::Vec};
++use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec::Vec};
+ use stela_boot_core::options::System;
+ use stela_drivers::{
+     bluetooth::{bcm4377, intel_pcie},
++    bus::dma::DmaAllocator,
+     probe::native::{Bcm4377, IntelBluetooth, PcieController, PcieHci},
+-    usb::bluetooth::{InitializationReport, Packet, UsbHci},
++    usb::bluetooth::{InitializationReport, Packet, UsbHci, voice},
+ };
+ use stela_soc::{
+     machine::{
+@@ -167,8 +171,43 @@
+     le: LeLog,
+     /// The lent controller's pairing log, to report.
+     notes: Vec<UsbBluetoothNote>,
++    /// Call audio, with `--bluetooth-calls` alone.
++    calls: Option<Calls>,
+ }
+ 
++/// One call's sound between the lent USB controller and the guest, each
++/// service turn. None of it is logged or kept past its turn or its call.
++#[derive(Default)]
++struct Calls {
++    /// Whether the guest's function has been offered voice links, which the
++    /// first service turn does, before the guest can configure it.
++    offered: bool,
++    /// The guest's voice link: its handle and number.
++    link: Option<(u16, u32)>,
++    /// What the guest said, and the frames the headset sent.
++    spoken: VecDeque<[u8; voice::PACKET_DATA]>,
++    heard: Vec<Option<Vec<u8>>>,
++    /// Whether it failed, for the rest of the boot, and whether that is
++    /// still to be told to the guest's function.
++    failed: bool,
++    failure_due: bool,
++}
++
++/// The guest's packets that wait here for the controller at most: 48 ms, as
++/// its function holds. Older ones go first.
++const SPOKEN: usize = 16;
++
++/// Takes the memory a call needs for the controller the guest will be lent,
++/// the first that initialized ([`HostBluetooth::first`]).
++pub fn prepare_calls(controllers: &mut [UsbHci], dma: &mut dyn DmaAllocator) {
++    let healthy = |hci: &&mut UsbHci| matches!(hci.initialization(), Some(Ok(_)) | None);
++    if let Some(hci) = controllers.iter_mut().find(healthy)
++        && let Err(error) = hci.prepare_voice(dma)
++    {
++        output::arguments(format_args!("BLUETOOTH CALLS not prepared: {error}\n"));
++    }
++}
++
+ /// What the log said of a lent controller's LE scan: the last scan it
+ /// named, whether that scan is still on, and the reports it counted; and of
+ /// its connections, the count of opened, closed and ended ones it said.
+@@ -344,6 +383,7 @@
+             power_cycles: 0,
+             le: LeLog::default(),
+             notes: Vec::new(),
++            calls: None,
+         })
+     }
+ 
+@@ -371,6 +411,7 @@
+             power_cycles: 0,
+             le: LeLog::default(),
+             notes: Vec::new(),
++            calls: None,
+         }
+     }
+ 
+@@ -418,6 +459,13 @@
+                 Self::modeled(root)
+             }
+         };
++        if options.bluetooth_calls {
++            let ready = guest.lent
++                && matches!(&guest.controller, Controller::Usb(hci) if hci.voice_ready());
++            guest.calls = ready.then(Calls::default);
++            let line = stela_boot_core::guest_bluetooth::calls_line(ready);
++            output::arguments(format_args!("{line}"));
++        }
+         guest.capture = options.bluetooth_trace;
+         if guest.capture {
+             let line = stela_boot_core::guest_bluetooth::TRACE_LINE;
+@@ -475,6 +523,24 @@
+         if core::mem::take(&mut self.capture) {
+             devices.bluetooth_capture();
+         }
++        if let Some(calls) = self.calls.as_mut() {
++            if !core::mem::replace(&mut calls.offered, true) {
++                devices.bluetooth_offer_calls();
++            }
++            let link = devices
++                .bluetooth_call()
++                .map(|link| (link.handle, link.generation));
++            if link != calls.link {
++                calls.link = link;
++                calls.spoken.clear();
++            }
++            while let Some(samples) = devices.bluetooth_call_take() {
++                if calls.spoken.len() == SPOKEN {
++                    calls.spoken.pop_front();
++                }
++                calls.spoken.push_back(samples);
++            }
++        }
+         self.trace.extend(devices.bluetooth_trace());
+         self.captured.extend(devices.bluetooth_captured());
+         let packets = core::iter::from_fn(|| devices.bluetooth_take()).collect();
+@@ -581,7 +647,42 @@
+         self.lend.is_some_and(|(fallback, _, _)| fallback.is_some())
+     }
+ 
++    /// Carries the call's sound to and from the controller, and starts and
++    /// stops its streams with it. A failure ends calls alone: the guest's
++    /// function is told and hangs up, and everything else goes on.
++    fn carry_call(&mut self) {
++        let ended = self.failed || self.fallen();
++        let (Some(calls), Controller::Usb(hci)) = (self.calls.as_mut(), &mut self.controller)
++        else {
++            return;
++        };
++        if ended {
++            calls.link = None;
++            calls.heard.clear();
++        }
++        if calls.failed || !(hci.voice_active() || calls.link.is_some()) {
++            calls.spoken.clear();
++            return;
++        }
++        // SAFETY: as in `transmit`.
++        let Some(_root) = (unsafe { RestoreRoot::try_enter(self.root) }) else {
++            return;
++        };
++        if let Err(error) = hci.exchange_voice(calls.link, &mut calls.spoken, &mut calls.heard) {
++            output::arguments(format_args!(
++                "BLUETOOTH CALLS FAILED {}: {error}; calls and headset microphones are off \
++                 until the next start, everything else goes on\n",
++                self.location
++            ));
++            calls.failed = true;
++            calls.failure_due = true;
++        }
++    }
++
+     pub fn transmit(&mut self, packets: Vec<Outbound>) {
++        // Before the guest's commands: a call's streams stop before a
++        // reset that ends it.
++        self.carry_call();
+         // The model answers inside the guest's function.
+         if self.failed || matches!(self.controller, Controller::Modeled) {
+             return;
+@@ -622,10 +723,11 @@
+         })
+     }
+ 
+-    /// Whether the controller's failure is still to be told to the guest's
+-    /// function.
++    /// Whether the controller's failure, or a call's sound or failure, is
++    /// still to be told to the guest's function.
+     pub fn failure_due(&self) -> bool {
+-        self.failure_due
++        let calls = self.calls.as_ref();
++        self.failure_due || calls.is_some_and(|calls| calls.failure_due || !calls.heard.is_empty())
+     }
+ 
+     /// Hands `packets` to the guest's controller, then the host
+@@ -637,6 +739,14 @@
+                 Packet::Event(bytes) => devices.bluetooth_event(&bytes),
+                 Packet::Acl(bytes) => devices.bluetooth_acl(&bytes),
+                 Packet::Diagnostic(_) => {}
++            }
++        }
++        if let Some(calls) = self.calls.as_mut() {
++            for frame in calls.heard.drain(..) {
++                devices.bluetooth_call_deliver(frame.as_deref());
++            }
++            if core::mem::take(&mut calls.failure_due) {
++                devices.bluetooth_calls_failed();
+             }
+         }
+         if core::mem::take(&mut self.failure_due) {
+--- a/crates/stela-boot/src/engine/start.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot/src/engine/start.rs	2026-12-26 03:57:50
+@@ -3849,6 +3849,8 @@
+             let device_needs = handoff.device_needs;
+             let audio = options.audio;
+             let usb_audio = options.usb_audio;
++            let bluetooth_calls =
++                options.bluetooth_calls && options.bluetooth_lend && options.input;
+             // Each PCI function's start has its own budget
+             // (`stela_drivers::probe::DEVICE_START_US`) and is given up past
+             // it; this whole bound only catches a stall outside every
+@@ -3890,6 +3892,7 @@
+                             device_needs,
+                             audio,
+                             usb_audio,
++                            bluetooth_calls,
+                         },
+                     )
+                 }
+--- a/crates/stela-boot/src/engine/storage.rs	2026-12-26 02:30:15
++++ b/crates/stela-boot/src/engine/storage.rs	2026-12-26 03:57:50
+@@ -1903,6 +1903,9 @@
+     pub audio: bool,
+     /// `--usb-audio`: a USB audio interface plays before HD Audio.
+     pub usb_audio: bool,
++    /// `--bluetooth-calls` with a controller to lend: its voice endpoints'
++    /// memory is taken while the devices start.
++    pub bluetooth_calls: bool,
+ }
+ 
+ /// Open the explicitly selected partitions in the loader's identity root
+@@ -1945,6 +1948,7 @@
+         device_needs,
+         audio,
+         usb_audio,
++        bluetooth_calls,
+     } = *selection;
+     if let Some(serial) = usb_disks
+         .iter()
+@@ -2385,6 +2389,9 @@
+         if let Some(state) = phone.diagnostic() {
+             output::arguments(format_args!("USB iphone {}: {state}\n", phone.location));
+         }
++    }
++    if bluetooth_calls {
++        super::bluetooth::prepare_calls(&mut devices.bluetooth, &mut dma);
+     }
+     let usb = super::usb::HostUsb::new(
+         core::mem::take(&mut devices.usb_hosts),
+--- a/crates/stela-boot-core/src/guest_bluetooth.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/guest_bluetooth.rs	2026-12-26 03:57:50
+@@ -60,6 +60,18 @@
+     )
+ }
+ 
++/// The line for a boot with `--bluetooth-calls`, `ready` when the lent
++/// controller can carry a call's sound.
++pub fn calls_line(ready: bool) -> &'static str {
++    if ready {
++        "BLUETOOTH CALLS on (experimental): macOS may open 8 kHz voice links to a headset; \
++         their sound is never logged\n"
++    } else {
++        "BLUETOOTH CALLS off: no lent Realtek USB controller is ready to carry them; headsets \
++         play music without their microphone\n"
++    }
++}
++
+ /// Whether the log says the `scan`th LE scan of a lent controller starting
+ /// and stopping: the first 16, then each power of two, so a daemon that
+ /// scans again every few seconds cannot fill the log.
+--- a/crates/stela-boot-core/src/options/parse.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/options/parse.rs	2026-12-26 03:57:50
+@@ -361,6 +361,7 @@
+             }
+             BLUETOOTH_TRACE => options.bluetooth_trace = true,
+             BLUETOOTH_LEND => options.bluetooth_lend = true,
++            BLUETOOTH_CALLS => options.bluetooth_calls = true,
+             WIFI_NATIVE => options.wifi_native = true,
+             WIFI_NATIVE_PORT => options.wifi_native_port = true,
+             NO_WIFI_NATIVE => options.no_wifi_native = true,
+--- a/crates/stela-boot-core/src/options/tests/fork_lines.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/options/tests/fork_lines.rs	2026-12-26 03:57:50
+@@ -99,7 +99,7 @@
+     value(option) == "on"
+ }
+ 
+-fn forks() -> [Fork; 32] {
++fn forks() -> [Fork; 33] {
+     [
+         Fork {
+             valid: &["--acpi-hardware"],
+@@ -341,6 +341,12 @@
+             duplicate: Some(Error::DuplicateNoBluetoothLend),
+         },
+         Fork {
++            valid: &["--bluetooth-calls"],
++            set: |o, _| o.bluetooth_calls = true,
++            bad: &[],
++            duplicate: None,
++        },
++        Fork {
+             valid: &["--iphone-tethering"],
+             set: |o, _| o.iphone_tethering = true,
+             bad: &[],
+@@ -426,6 +432,7 @@
+         // No line setup or the stick writes gives the guest a speaker;
+         // the boot's defaults do (apply_feature_defaults).
+         assert!(!options.audio && !options.no_audio && !options.no_bluetooth_lend);
++        assert!(!options.bluetooth_calls);
+         assert!(!options.store_esp);
+         assert!(!options.io_cstates);
+     }
+--- a/crates/stela-boot-core/src/options/tests.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/options/tests.rs	2026-12-26 03:57:50
+@@ -854,6 +854,20 @@
+     assert_eq!(options.to_string(), line);
+ }
+ 
++/// Call audio is off unless asked for, by the boot's defaults too, and
++/// survives the line a setup writes.
++#[test]
++fn bluetooth_calls_round_trip_and_are_never_on_by_default() {
++    assert!(!System::default().bluetooth_calls);
++    let mut plain = round_trip("--system --input --bluetooth-lend");
++    plain.apply_feature_defaults();
++    assert!(plain.bluetooth_lend && !plain.bluetooth_calls);
++    let line = format!("--system --storage {DISK} --input {BLUETOOTH_LEND} {BLUETOOTH_CALLS}");
++    let options = round_trip(&line);
++    assert!(options.bluetooth_calls);
++    assert_eq!(options.to_string(), line);
++}
++
+ /// The guest's PCIe Wi-Fi path is off unless asked for, even with
+ /// `--input`, and either stage survives the line a setup writes.
+ #[test]
+--- a/crates/stela-boot-core/src/options.rs	2026-12-24 15:37:50
++++ b/crates/stela-boot-core/src/options.rs	2026-12-26 03:57:50
+@@ -150,6 +150,10 @@
+ pub const USB4_APPROVE: &str = "--usb4-approve";
+ pub const BLUETOOTH_TRACE: &str = "--bluetooth-trace";
+ pub const BLUETOOTH_LEND: &str = "--bluetooth-lend";
++/// Carries the sound of Bluetooth calls and headset microphones through the
++/// lent controller ([`System::bluetooth_calls`]). Experimental, never on by
++/// default.
++pub const BLUETOOTH_CALLS: &str = "--bluetooth-calls";
+ /// Presents the guest Apple's PCIe root complex with the BCM4387 Wi-Fi
+ /// function on port 0, so macOS's own Wi-Fi drivers bind, whatever the
+ /// guest network's adapter ([`Options::wifi_native`]). A boot whose guest
+@@ -910,6 +914,10 @@
+     /// when the host's fails or stalls (`--bluetooth-lend`). Without it the
+     /// guest gets the model alone.
+     pub bluetooth_lend: bool,
++    /// Offer macOS voice links (HFP calls and headset microphones, 8 kHz)
++    /// on the lent controller, a Realtek USB one (`--bluetooth-calls`).
++    /// Without it a headset plays music alone, as before.
++    pub bluetooth_calls: bool,
+     /// Present the guest J473AP's PCIe root complex (`apcie,t8112`) with
+     /// port 0 and the modeled BCM4387 Wi-Fi function behind it whatever the
+     /// guest network's adapter (`--wifi-native`). Without it the chip is
+@@ -1216,6 +1224,7 @@
+             trackpad: None,
+             bluetooth_trace: false,
+             bluetooth_lend: false,
++            bluetooth_calls: false,
+             wifi_native: false,
+             wifi_native_port: false,
+             no_wifi_native: false,
+@@ -1933,6 +1942,7 @@
+         line.flag("--input", self.input)?;
+         line.value(TRACKPAD, self.trackpad.map(GuestTrackpad::name))?;
+         line.flag(BLUETOOTH_LEND, self.bluetooth_lend)?;
++        line.flag(BLUETOOTH_CALLS, self.bluetooth_calls)?;
+         line.flag(BLUETOOTH_TRACE, self.bluetooth_trace)?;
+         line.flag(WIFI_NATIVE, self.wifi_native)?;
+         line.flag(WIFI_NATIVE_PORT, self.wifi_native_port)?;
+--- a/crates/stela-drivers/src/usb/bluetooth/host/voice/tests.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/usb/bluetooth/host/voice/tests.rs	2026-12-26 03:57:50
+@@ -0,0 +1,313 @@
++use super::*;
++use crate::{
++    bus::dma::TestRegion,
++    usb::{bluetooth::Binding, bluetooth::mediatek::media::tests::binding, xhci},
++};
++
++const FRAME: usize = 17;
++
++/// Endpoints whose controller the test plays: which slots are queued, each
++/// direction in order, and what became of each.
++struct Model {
++    memory: [Vec<u8>; 2],
++    queued: [VecDeque<(usize, usize)>; 2],
++    done: [VecDeque<(usize, Result<IsoCompletion, BlockError>)>; 2],
++    sent: Vec<u8>,
++    cancelled: [u32; 2],
++    stuck: bool,
++}
++
++impl Model {
++    fn new() -> Self {
++        Self {
++            memory: [vec![0; AREA], vec![0; AREA]],
++            queued: Default::default(),
++            done: Default::default(),
++            sent: Vec::new(),
++            cancelled: [0; 2],
++            stuck: false,
++        }
++    }
++
++    /// `count` frame times pass: the headset sends `frame` in each and takes
++    /// what is queued. How many found nothing to take.
++    fn frames(&mut self, count: usize, frame: &[u8]) -> usize {
++        let mut idle = 0;
++        for _ in 0..count {
++            if let Some((slot, _)) = self.queued[0].pop_front() {
++                self.memory[0][slot * SLOT..][..frame.len()].copy_from_slice(frame);
++                self.end(0, slot, frame.len(), IsoStatus::Short);
++            }
++            match self.queued[1].pop_front() {
++                Some((slot, length)) => {
++                    let bytes = self.memory[1][slot * SLOT..][..length].to_vec();
++                    self.sent.extend(bytes);
++                    self.end(1, slot, length, IsoStatus::Success);
++                }
++                None => idle += 1,
++            }
++        }
++        idle
++    }
++
++    fn end(&mut self, side: usize, slot: usize, bytes: usize, status: IsoStatus) {
++        self.done[side].push_back((slot, Ok(IsoCompletion { bytes, status })));
++    }
++
++    fn lose(&mut self, side: usize, status: IsoStatus) {
++        let (slot, _) = self.queued[side].pop_front().unwrap();
++        self.end(side, slot, 0, status);
++    }
++}
++
++impl Port for Model {
++    fn submit(&mut self, input: bool, slot: usize, length: usize) -> Result<(), BlockError> {
++        let side = usize::from(!input);
++        assert!(length <= FRAME);
++        assert!(self.queued[side].iter().all(|q| q.0 != slot), "in use");
++        assert!(self.done[side].iter().all(|q| q.0 != slot), "in use");
++        self.queued[side].push_back((slot, length));
++        Ok(())
++    }
++    fn completed(&mut self, input: bool, slot: usize) -> Option<Result<IsoCompletion, BlockError>> {
++        let side = usize::from(!input);
++        let (_, result) = self.done[side].pop_front_if(|done| done.0 == slot)?;
++        Some(result)
++    }
++    fn cancel(&mut self, input: bool) -> Result<(), BlockError> {
++        if self.stuck {
++            return Err(BlockError::Timeout);
++        }
++        let side = usize::from(!input);
++        self.cancelled[side] += 1;
++        self.queued[side].clear();
++        self.done[side].clear();
++        Ok(())
++    }
++    fn bytes(&mut self, input: bool, slot: usize) -> &mut [u8] {
++        &mut self.memory[usize::from(!input)][slot * SLOT..(slot + 1) * SLOT]
++    }
++}
++
++struct Call {
++    flow: Flow,
++    port: Model,
++    spoken: VecDeque<[u8; PACKET_DATA]>,
++    heard: Vec<Option<Vec<u8>>>,
++}
++
++impl Call {
++    fn new() -> Self {
++        let mut call = Self {
++            flow: Flow::default(),
++            port: Model::new(),
++            spoken: VecDeque::new(),
++            heard: Vec::new(),
++        };
++        call.turn().unwrap();
++        call
++    }
++    fn turn(&mut self) -> Result<(), BlockError> {
++        self.flow.receive(&mut self.port, FRAME, &mut self.heard)?;
++        self.flow
++            .send(&mut self.port, FRAME, 0x0102, &mut self.spoken)
++    }
++    fn packets(&self) -> Vec<u8> {
++        assert!(self.port.sent.len().is_multiple_of(PACKET_DATA + HEADER));
++        self.port
++            .sent
++            .chunks(PACKET_DATA + HEADER)
++            .map(|packet| {
++                assert_eq!(packet[..HEADER], [0x02, 0x01, 48]);
++                assert!(packet[HEADER..].iter().all(|b| *b == packet[HEADER]));
++                packet[HEADER]
++            })
++            .collect()
++    }
++}
++
++/// Ten seconds of a call with turns 1 to 9 ms apart: every packet arrives
++/// whole, in order, with no gap once the sound flows.
++#[test]
++fn a_call_flows_both_ways_over_uneven_turns() {
++    let mut call = Call::new();
++    let (mut ms, mut packet, mut idle, mut turns) = (0usize, 0usize, 0, 0usize);
++    while ms < 10_000 {
++        let gap = 1 + turns * 5 % 9;
++        turns += 1;
++        let late = call.port.frames(gap, &[7; FRAME]);
++        ms += gap;
++        while packet * 3 <= ms {
++            call.spoken.push_back([packet as u8; PACKET_DATA]);
++            packet += 1;
++        }
++        call.turn().unwrap();
++        if ms > 60 {
++            idle += late;
++        }
++        assert!(call.port.queued[1].len() <= AHEAD * 3);
++        assert_eq!(call.port.queued[0].len(), DEPTH);
++        assert!(call.spoken.len() <= CUSHION);
++    }
++    assert_eq!(idle, 0);
++    assert_eq!(call.heard.len(), ms);
++    assert!(call.heard.iter().all(|f| f.as_deref() == Some(&[7; FRAME])));
++    let whole = call.port.sent.len() / (PACKET_DATA + HEADER) * (PACKET_DATA + HEADER);
++    call.port.sent.truncate(whole);
++    let packets = call.packets();
++    assert!(packets.len() > 3300);
++    assert!(packets.iter().enumerate().all(|(n, p)| *p == n as u8));
++}
++
++#[test]
++fn output_waits_for_its_cushion_at_first_and_after_it_ran_dry() {
++    let mut call = Call::new();
++    for start in [1, 11] {
++        for n in 0..CUSHION as u8 - 1 {
++            call.spoken.push_back([start + n; PACKET_DATA]);
++            call.turn().unwrap();
++            assert!(call.port.queued[1].is_empty());
++        }
++        call.spoken.push_back([start + 3; PACKET_DATA]);
++        call.turn().unwrap();
++        assert_eq!(call.port.queued[1].len(), 12);
++        call.port.frames(20, &[]);
++        call.turn().unwrap();
++    }
++    assert_eq!(call.packets(), [1, 2, 3, 4, 11, 12, 13, 14]);
++    // Empty frames are no loss, and nothing was heard.
++    assert!(call.heard.is_empty());
++}
++
++/// Frames lost to the bus are losses, not failures; a stream behind its
++/// schedule starts again; one that never runs, or cannot be ended, fails.
++#[test]
++fn lost_frames_and_stopped_streams_do_not_end_the_call() {
++    let mut call = Call::new();
++    for n in 0..8 {
++        call.spoken.push_back([n; PACKET_DATA]);
++    }
++    call.turn().unwrap();
++    for status in [
++        IsoStatus::Transaction,
++        IsoStatus::Babble,
++        IsoStatus::Bandwidth,
++    ] {
++        call.port.lose(0, status);
++        call.port.lose(1, status);
++        call.turn().unwrap();
++        assert_eq!(call.heard.pop(), Some(None));
++        assert_eq!(call.port.cancelled, [0, 0]);
++    }
++    call.port.lose(0, IsoStatus::MissedService);
++    call.port.lose(1, IsoStatus::MissedService);
++    call.turn().unwrap();
++    assert_eq!(call.port.cancelled, [1, 1]);
++    assert_eq!(call.heard.pop(), Some(None));
++    assert_eq!(call.port.queued[0].len(), DEPTH);
++    assert!(call.port.queued[1].is_empty());
++    // An event that did not add up is the same.
++    let (slot, _) = call.port.queued[0].pop_front().unwrap();
++    call.port.done[0].push_back((slot, Err(BlockError::Protocol("test"))));
++    call.turn().unwrap();
++    assert_eq!(call.port.cancelled, [2, 1]);
++    // Sound that flows forgets the restarts.
++    call.port.frames(1, &[1; FRAME]);
++    call.turn().unwrap();
++    for _ in 0..RESTARTS {
++        call.port.lose(0, IsoStatus::MissedService);
++        call.turn().unwrap();
++    }
++    call.port.lose(0, IsoStatus::MissedService);
++    assert!(call.turn().is_err());
++    let mut call = Call::new();
++    call.port.stuck = true;
++    call.port.lose(0, IsoStatus::MissedService);
++    assert_eq!(call.turn(), Err(BlockError::Timeout));
++}
++
++fn realtek(controller: &xhci::Shared) -> (xhci::Device, Binding) {
++    let mut device = binding().device().clone();
++    device.descriptor[8..12].copy_from_slice(&[0xda, 0x0b, 0x71, 0x87]);
++    device.id = controller.borrow().test_device_id(device.slot).unwrap();
++    let interface = crate::usb::descriptor::interfaces(&device.configuration)[0].clone();
++    let binding = Binding::new(&device, &interface).unwrap();
++    (device, binding)
++}
++
++/// The real endpoint code on the modelled xHCI: preparation takes all the
++/// memory, a call then runs on alternate 2's endpoints with none, and its
++/// end retires them.
++#[test]
++fn a_call_runs_on_the_xhci_with_the_memory_taken_before() {
++    let mut dma = TestRegion::new(256 * 1024 * 8);
++    let fixture = xhci::model::iso_class_fixture(&mut dma, xhci::HIGH_SPEED);
++    let controller = fixture.controller();
++    let (device, binding) = realtek(&controller);
++    let mut hci = Hci::attach(controller, &device, binding, &mut dma).unwrap();
++    assert!(!hci.voice_ready());
++    hci.prepare_voice(&mut dma).unwrap();
++    assert!(hci.voice_ready());
++    assert!(hci.prepare_voice(&mut dma).is_err());
++    let mut voice = hci.io.voice.take().unwrap();
++    assert_eq!(voice.pair.alternate, 2);
++    assert!(!voice.configured);
++    for call in 1..=3u8 {
++        voice.configure(&mut hci.io, &mut NoMemory).unwrap();
++        let (input, output) = (voice.pair.input.dci(), voice.pair.output.dci());
++        let mut flow = Flow::default();
++        let mut heard = Vec::new();
++        let mut spoken: VecDeque<_> = [[call; PACKET_DATA]; CUSHION].into();
++        let frame = service_bytes(voice.pair.output);
++        // The fixture's alternates are 17 bytes times their number.
++        let frames = (PACKET_DATA + HEADER).div_ceil(frame) * CUSHION;
++        for _ in 0..2 {
++            let mut port = Endpoints {
++                host: &hci.io,
++                pair: voice.pair,
++                input: &mut voice.input,
++                output: &mut voice.output,
++            };
++            flow.receive(&mut port, frame, &mut heard).unwrap();
++            flow.send(&mut port, frame, 0x0102, &mut spoken).unwrap();
++            if !flow.writing.is_empty() {
++                assert_eq!(flow.writing.len(), frames);
++                assert_eq!(port.bytes(false, 0)[..4], [0x02, 0x01, 48, call]);
++                for _ in 0..frames {
++                    fixture.complete(output, 1, 0);
++                }
++                fixture.complete(input, 1, 0);
++            }
++        }
++        assert!(flow.writing.is_empty());
++        assert_eq!(heard.len(), 1);
++        assert_eq!(flow.reading.len(), DEPTH);
++        voice.deconfigure(&mut hci.io).unwrap();
++        assert!(voice.input.queued.iter().all(Option::is_none));
++    }
++    hci.io.voice = Some(voice);
++    assert_eq!(hci.state(), State::Open);
++}
++
++#[test]
++fn only_a_realtek_controller_carries_voice() {
++    let mut dma = TestRegion::new(256 * 1024 * 8);
++    let fixture = xhci::model::iso_class_fixture(&mut dma, xhci::HIGH_SPEED);
++    let controller = fixture.controller();
++    let mut device = binding().device().clone();
++    device.id = controller.borrow().test_device_id(device.slot).unwrap();
++    let interface = crate::usb::descriptor::interfaces(&device.configuration)[0].clone();
++    let binding = Binding::new(&device, &interface).unwrap();
++    let mut hci = Hci::attach(controller, &device, binding, &mut dma).unwrap();
++    assert!(hci.prepare_voice(&mut dma).is_err());
++    assert!(!hci.voice_ready());
++    let mut heard = Vec::new();
++    let mut spoken: VecDeque<_> = [[1; PACKET_DATA]].into();
++    assert!(hci.exchange_voice(None, &mut spoken, &mut heard).is_ok());
++    assert!(spoken.is_empty());
++    assert!(
++        hci.exchange_voice(Some((1, 1)), &mut spoken, &mut heard)
++            .is_err()
++    );
++    assert_eq!(hci.state(), State::Open);
++}
+--- a/crates/stela-drivers/src/usb/bluetooth/host/voice.rs	1969-12-31 18:00:00
++++ b/crates/stela-drivers/src/usb/bluetooth/host/voice.rs	2026-12-26 03:57:50
+@@ -0,0 +1,483 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! One call's sound over an initialized Realtek controller's synchronous
++//! interface, for the owner that shares the controller with a guest.
++//!
++//! [`super::media`]'s sessions own the whole controller and close it on any
++//! failure, a frame that missed its time included. A guest's music, keyboard
++//! and mouse are on the same controller, so here a lost frame is a lost
++//! frame, a stream that stopped is started again, and a failure ends voice
++//! alone ([`Hci::exchange_voice`]); the HCI transport stays open.
++//!
++//! Only narrowband is carried: 16-bit samples the controller codes as CVSD,
++//! one link, on the alternate setting Linux's btusb takes for it
++//! (`Bindings::sco`), alternate 2: a packet of 48 bytes and its three-byte
++//! header in three frames. All memory is taken by [`Hci::prepare_voice`],
++//! which also has the xHCI allocate the endpoints' rings: a removed
++//! endpoint's ring is kept for the next one, so calls allocate nothing.
++use super::Host;
++use crate::{
++    block::BlockError,
++    bus::dma::{DmaAllocator, DmaBuffer},
++    usb::{
++        bluetooth::{
++            Hci, Io, State,
++            mediatek::media::{AirMode, Bindings, Pair, Voice as Settings, service_bytes},
++        },
++        descriptor::Endpoint,
++        xhci::{IsoCompletion, IsoStatus, IsoTransfer},
++    },
++};
++use alloc::{collections::VecDeque, vec::Vec};
++use core::sync::atomic::{Ordering, fence};
++
++/// Data bytes of each packet to the controller: 24 samples, 3 ms.
++pub const PACKET_DATA: usize = 48;
++const HEADER: usize = 3;
++/// Transfers each direction has at most: 64 ms of one-millisecond frames,
++/// which a late service turn stays within.
++const DEPTH: usize = 64;
++/// Bytes of each direction's buffer a transfer has. The frames are 17 bytes.
++const SLOT: usize = 64;
++const AREA: usize = DEPTH * SLOT;
++/// Packets that wait before the first goes, and again after the controller
++/// ran out: 12 ms, for turns that come late.
++const CUSHION: usize = 4;
++/// Packets with the controller at most: 24 ms, so the call is not late.
++const AHEAD: usize = 8;
++/// Streams started again, with no frame carried between, at which voice is
++/// given up.
++const RESTARTS: u32 = 16;
++
++/// What the synchronous endpoints do, for the pacing to run on.
++trait Port {
++    /// Queues the frame in `slot`: `length` bytes to send, or room for one.
++    fn submit(&mut self, input: bool, slot: usize, length: usize) -> Result<(), BlockError>;
++    /// What became of the frame in `slot`, once it has ended.
++    fn completed(&mut self, input: bool, slot: usize) -> Option<Result<IsoCompletion, BlockError>>;
++    /// Ends every frame queued; an error leaves the endpoint unusable.
++    fn cancel(&mut self, input: bool) -> Result<(), BlockError>;
++    /// The bytes of `slot`.
++    fn bytes(&mut self, input: bool, slot: usize) -> &mut [u8];
++}
++
++/// What waits in each direction, and the frames queued.
++#[derive(Default)]
++struct Flow {
++    /// The input slots queued, from the next to complete.
++    reading: VecDeque<usize>,
++    /// The output slots queued, from the next to complete; a slot is reused
++    /// in turn.
++    writing: VecDeque<usize>,
++    next_output: usize,
++    /// Whether output runs, past its cushion.
++    flowing: bool,
++    restarts: u32,
++}
++
++impl Flow {
++    /// The direction stopped: its frames are ended, to be queued afresh.
++    fn restart(&mut self, port: &mut impl Port, input: bool) -> Result<(), BlockError> {
++        self.restarts += 1;
++        if self.restarts > RESTARTS {
++            return Err(BlockError::Unsupported(
++                "Bluetooth voice stream that stops each time it starts",
++            ));
++        }
++        port.cancel(input)?;
++        if input {
++            self.reading.clear();
++        } else {
++            self.writing.clear();
++            self.flowing = false;
++        }
++        Ok(())
++    }
++
++    /// Queues every input slot that is free.
++    fn read_ahead(&mut self, port: &mut impl Port, frame: usize) -> Result<(), BlockError> {
++        while self.reading.len() < DEPTH {
++            let slot = self.reading.back().map_or(0, |last| (last + 1) % DEPTH);
++            port.submit(true, slot, frame)?;
++            self.reading.push_back(slot);
++        }
++        Ok(())
++    }
++
++    /// The frames that came since the last turn, in order: `None` for one
++    /// lost.
++    fn receive(
++        &mut self,
++        port: &mut impl Port,
++        frame: usize,
++        heard: &mut Vec<Option<Vec<u8>>>,
++    ) -> Result<(), BlockError> {
++        // At most what was queued: what completes while this runs is the
++        // next turn's.
++        for _ in 0..self.reading.len() {
++            let Some(&slot) = self.reading.front() else {
++                break;
++            };
++            let Some(done) = port.completed(true, slot) else {
++                break;
++            };
++            match done {
++                Ok(IsoCompletion {
++                    bytes,
++                    status: IsoStatus::Success | IsoStatus::Short,
++                }) => {
++                    self.restarts = 0;
++                    self.reading.pop_front();
++                    let bytes = bytes.min(frame);
++                    if bytes > 0 {
++                        heard.push(Some(port.bytes(true, slot)[..bytes].to_vec()));
++                    }
++                }
++                Ok(IsoCompletion { status, .. }) if status != IsoStatus::MissedService => {
++                    self.reading.pop_front();
++                    heard.push(None);
++                }
++                // The schedule is behind, or its events did not add up.
++                _ => {
++                    heard.push(None);
++                    self.restart(port, true)?;
++                    break;
++                }
++            }
++        }
++        self.read_ahead(port, frame)
++    }
++
++    /// Ends the output frames that went, then sends what waits as far as
++    /// the controller may have it.
++    fn send(
++        &mut self,
++        port: &mut impl Port,
++        frame: usize,
++        handle: u16,
++        spoken: &mut VecDeque<[u8; PACKET_DATA]>,
++    ) -> Result<(), BlockError> {
++        while let Some(&slot) = self.writing.front() {
++            match port.completed(false, slot) {
++                None => break,
++                Some(Ok(done)) if done.status != IsoStatus::MissedService => {
++                    if done.status == IsoStatus::Success {
++                        self.restarts = 0;
++                    }
++                    self.writing.pop_front();
++                }
++                Some(_) => self.restart(port, false)?,
++            }
++        }
++        if self.writing.is_empty() {
++            self.flowing = false;
++        }
++        if !self.flowing && spoken.len() < CUSHION {
++            return Ok(());
++        }
++        let frames = (HEADER + PACKET_DATA).div_ceil(frame);
++        while self.writing.len() + frames <= (AHEAD * frames).min(DEPTH) {
++            let Some(data) = spoken.pop_front() else {
++                break;
++            };
++            let mut packet = [0; HEADER + PACKET_DATA];
++            packet[..2].copy_from_slice(&handle.to_le_bytes());
++            packet[2] = PACKET_DATA as u8;
++            packet[HEADER..].copy_from_slice(&data);
++            for part in packet.chunks(frame) {
++                let slot = self.next_output;
++                port.bytes(false, slot)[..part.len()].copy_from_slice(part);
++                port.submit(false, slot, part.len())?;
++                self.next_output = (slot + 1) % DEPTH;
++                self.writing.push_back(slot);
++            }
++            self.flowing = true;
++        }
++        Ok(())
++    }
++}
++
++/// One direction's buffer and the transfers that name it.
++struct Area {
++    dma: DmaBuffer,
++    queued: Vec<Option<IsoTransfer>>,
++}
++
++impl Area {
++    fn new(dma: &mut dyn DmaAllocator) -> Result<Self, BlockError> {
++        Ok(Self {
++            dma: dma.allocate(AREA, AREA)?,
++            queued: (0..DEPTH).map(|_| None).collect(),
++        })
++    }
++}
++
++/// Voice's memory and state, for the rest of the boot: as the transport's
++/// own buffers, none is ever freed, so a transfer that could not be ended
++/// names no other's memory.
++pub(super) struct Voice {
++    pair: Pair,
++    input: Area,
++    output: Area,
++    /// The open link's handle and number, and its frames.
++    link: Option<((u16, u32), Flow)>,
++    /// Whether the endpoints are configured.
++    configured: bool,
++    /// A failure ended voice for good.
++    failed: bool,
++}
++
++/// The endpoints of `voice` on `host`.
++struct Endpoints<'a> {
++    host: &'a Host,
++    pair: Pair,
++    input: &'a mut Area,
++    output: &'a mut Area,
++}
++
++impl Endpoints<'_> {
++    fn side(&mut self, input: bool) -> (Endpoint, &mut Area) {
++        match input {
++            true => (self.pair.input, self.input),
++            false => (self.pair.output, self.output),
++        }
++    }
++}
++
++impl Port for Endpoints<'_> {
++    fn submit(&mut self, input: bool, slot: usize, length: usize) -> Result<(), BlockError> {
++        let host = self.host;
++        let (endpoint, area) = self.side(input);
++        if area.queued[slot].is_some() {
++            return Err(BlockError::Unsupported("Bluetooth voice frame in use"));
++        }
++        fence(Ordering::Release);
++        area.queued[slot] = Some(host.controller.borrow_mut().device(host.id)?.submit_iso(
++            endpoint.dci(),
++            area.dma.physical() + (slot * SLOT) as u64,
++            length,
++        )?);
++        Ok(())
++    }
++
++    fn completed(&mut self, input: bool, slot: usize) -> Option<Result<IsoCompletion, BlockError>> {
++        let host = self.host;
++        let (_, area) = self.side(input);
++        let ticket = area.queued[slot].as_ref()?;
++        let done = match host.controller.borrow_mut().device(host.id) {
++            Ok(mut device) => device.completed_iso(ticket)?,
++            Err(error) => Err(error),
++        };
++        if done.is_ok() {
++            area.queued[slot] = None;
++            fence(Ordering::Acquire);
++        }
++        Some(done)
++    }
++
++    fn cancel(&mut self, input: bool) -> Result<(), BlockError> {
++        let host = self.host;
++        let (endpoint, area) = self.side(input);
++        host.controller
++            .borrow_mut()
++            .device(host.id)?
++            .cancel(endpoint.dci())?;
++        area.queued.fill_with(|| None);
++        Ok(())
++    }
++
++    fn bytes(&mut self, input: bool, slot: usize) -> &mut [u8] {
++        &mut self.side(input).1.dma.bytes_mut()[slot * SLOT..(slot + 1) * SLOT]
++    }
++}
++
++/// The rings are kept from [`Hci::prepare_voice`].
++struct NoMemory;
++impl DmaAllocator for NoMemory {
++    fn allocate(&mut self, _: usize, _: usize) -> Result<DmaBuffer, BlockError> {
++        Err(BlockError::NoDmaMemory)
++    }
++}
++
++impl Voice {
++    fn configure(&mut self, host: &mut Host, dma: &mut dyn DmaAllocator) -> Result<(), BlockError> {
++        // Before the command: one that fails may still have configured them.
++        self.configured = true;
++        host.controller
++            .borrow_mut()
++            .device(host.id)?
++            .configure(&self.pair.endpoints(), None, dma)
++    }
++
++    fn deconfigure(&mut self, host: &mut Host) -> Result<(), BlockError> {
++        if self.configured {
++            host.controller
++                .borrow_mut()
++                .device(host.id)?
++                .deconfigure(&self.pair.endpoints())?;
++            self.configured = false;
++            for area in [&mut self.input, &mut self.output] {
++                area.queued.fill_with(|| None);
++            }
++        }
++        Ok(())
++    }
++
++    fn select(&self, host: &mut Host, alternate: u8) -> Result<(), BlockError> {
++        let interface = u16::from(self.pair.interface);
++        host.control(
++            crate::usb::descriptor::setup(1, 11, u16::from(alternate), interface, 0),
++            &[],
++        )
++    }
++
++    /// Ends the open link's streams, as btusb does when the last link goes.
++    fn stop(&mut self, host: &mut Host) -> Result<(), BlockError> {
++        if self.link.take().is_none() {
++            return Ok(());
++        }
++        self.deconfigure(host)?;
++        self.select(host, 0)
++    }
++
++    fn start(&mut self, host: &mut Host, link: (u16, u32)) -> Result<(), BlockError> {
++        host.controller
++            .borrow_mut()
++            .device(host.id)?
++            .preflight_endpoints(&self.pair.endpoints())?;
++        self.link = Some((link, Flow::default()));
++        self.select(host, self.pair.alternate)?;
++        self.configure(host, &mut NoMemory)
++    }
++
++    fn exchange(
++        &mut self,
++        host: &mut Host,
++        link: Option<(u16, u32)>,
++        spoken: &mut VecDeque<[u8; PACKET_DATA]>,
++        heard: &mut Vec<Option<Vec<u8>>>,
++    ) -> Result<(), BlockError> {
++        if self.link.as_ref().map(|(open, _)| *open) != link {
++            self.stop(host)?;
++            if let Some(link) = link {
++                self.start(host, link)?;
++            }
++        }
++        let Some(((handle, _), flow)) = &mut self.link else {
++            spoken.clear();
++            return Ok(());
++        };
++        let mut port = Endpoints {
++            host,
++            pair: self.pair,
++            input: &mut self.input,
++            output: &mut self.output,
++        };
++        flow.receive(&mut port, service_bytes(self.pair.input), heard)?;
++        flow.send(&mut port, service_bytes(self.pair.output), *handle, spoken)
++    }
++
++    /// The transport closes: every transfer ends.
++    pub(super) fn close(&mut self, host: &mut Host) -> Result<(), BlockError> {
++        self.failed = true;
++        self.stop(host)?;
++        self.deconfigure(host)
++    }
++}
++
++impl Hci<Host> {
++    /// Takes everything a call needs from `dma`, so that voice can start and
++    /// stop later without it. An error leaves the controller as it was, but
++    /// for memory, and without voice.
++    pub fn prepare_voice(&mut self, dma: &mut dyn DmaAllocator) -> Result<(), BlockError> {
++        self.io.validate()?;
++        if self.state != State::Open || self.io.voice.is_some() || self.io.media.is_some() {
++            return Err(BlockError::Unsupported("Bluetooth voice ownership"));
++        }
++        let unusable = |_| BlockError::Unsupported("Bluetooth voice interface");
++        let pair = Bindings::realtek_sco(&self.binding)
++            .and_then(|bindings| {
++                bindings.sco(Settings {
++                    connections: 1,
++                    air_mode: AirMode::Cvsd,
++                    voice_setting: 0x0060,
++                })
++            })
++            .map_err(unusable)?
++            .ok_or(BlockError::Unsupported("Bluetooth voice alternate"))?;
++        if pair
++            .endpoints()
++            .iter()
++            .any(|&endpoint| service_bytes(endpoint) > SLOT)
++        {
++            return Err(BlockError::Unsupported("Bluetooth voice frame size"));
++        }
++        let mut voice = Voice {
++            pair,
++            input: Area::new(dma)?,
++            output: Area::new(dma)?,
++            link: None,
++            configured: false,
++            failed: false,
++        };
++        // The interface stays on its empty alternate setting: the endpoints
++        // are only configured in the xHCI, which allocates their rings.
++        let result = voice
++            .configure(&mut self.io, dma)
++            .and_then(|()| voice.deconfigure(&mut self.io));
++        // Kept on a failure too: the xHCI may know the endpoints.
++        voice.failed = result.is_err();
++        self.io.voice = Some(voice);
++        result
++    }
++
++    /// Whether a call can be carried.
++    pub fn voice_ready(&self) -> bool {
++        self.state == State::Open && self.io.voice.as_ref().is_some_and(|voice| !voice.failed)
++    }
++
++    /// Whether a call's streams run.
++    pub fn voice_active(&self) -> bool {
++        self.io
++            .voice
++            .as_ref()
++            .is_some_and(|voice| voice.link.is_some())
++    }
++
++    /// One turn of the voice link `link`, its handle and a number that
++    /// differs for each link, `None` while there is none: streams start and
++    /// stop with it. `spoken` goes to the controller as far as it may;
++    /// `heard` gains the controller's frames, `None` for each lost. An error
++    /// ends voice for the boot, the streams stopped as far as they can be;
++    /// the transport stays open.
++    pub fn exchange_voice(
++        &mut self,
++        link: Option<(u16, u32)>,
++        spoken: &mut VecDeque<[u8; PACKET_DATA]>,
++        heard: &mut Vec<Option<Vec<u8>>>,
++    ) -> Result<(), BlockError> {
++        if !self.voice_ready() {
++            spoken.clear();
++            return match link {
++                Some(_) => Err(BlockError::Unsupported("Bluetooth voice not ready")),
++                None => Ok(()),
++            };
++        }
++        let Some(mut voice) = self.io.voice.take() else {
++            return Ok(());
++        };
++        let mut result = voice.exchange(&mut self.io, link, spoken, heard);
++        if result.is_err() {
++            spoken.clear();
++            voice.failed = true;
++            // The first error is the one to tell.
++            if let Err(stopped) = voice.stop(&mut self.io) {
++                result = result.or(Err(stopped));
++            }
++        }
++        self.io.voice = Some(voice);
++        result
++    }
++}
++
++#[cfg(test)]
++mod tests;
+--- a/crates/stela-drivers/src/usb/bluetooth/host.rs	2026-12-24 15:37:50
++++ b/crates/stela-drivers/src/usb/bluetooth/host.rs	2026-12-26 03:57:50
+@@ -14,6 +14,7 @@
+ 
+ mod diagnostics;
+ mod media;
++pub mod voice;
+ 
+ const SEND_US: u64 = 5_000_000;
+ // MediaTek's complete initialization attempt is the longest USB vendor budget.
+@@ -52,6 +53,7 @@
+     /// The last close retired every transfer, so the receives may post again.
+     reopenable: bool,
+     media: Option<media::Native>,
++    voice: Option<voice::Voice>,
+     diagnostics: Option<diagnostics::Native>,
+ }
+ 
+@@ -93,6 +95,7 @@
+             closed: false,
+             reopenable: false,
+             media: None,
++            voice: None,
+             diagnostics: None,
+         };
+         Ok(Self::from_io(binding, host))
+@@ -270,6 +273,13 @@
+         } else {
+             None
+         };
++        if let Some(mut voice) = self.voice.take() {
++            let result = voice.close(self);
++            self.voice = Some(voice);
++            if let Err(error) = result {
++                failure.get_or_insert(error);
++            }
++        }
+         if let Some(mut diagnostics) = self.diagnostics.take() {
+             let result = diagnostics.close(self);
+             self.diagnostics = Some(diagnostics);
+@@ -307,7 +317,11 @@
+     }
+     fn reopen(&mut self) -> Result<(), BlockError> {
+         self.validate()?;
+-        if !self.closed || !self.reopenable || self.diagnostics.is_some() {
++        if !self.closed
++            || !self.reopenable
++            || self.diagnostics.is_some()
++            || self.voice.is_some()
++        {
+             return Err(BlockError::Unsupported(
+                 "USB Bluetooth transport did not close cleanly",
+             ));
+--- a/crates/stela-drivers/src/usb/bluetooth.rs	2026-12-25 22:05:44
++++ b/crates/stela-drivers/src/usb/bluetooth.rs	2026-12-26 03:57:50
+@@ -36,7 +36,9 @@
+ //! The separate [`mediatek::media`] session adds this PC's initialized MT7925
+ //! SCO/interrupt-ISO transport. [`realtek::media`] and [`qca::media`] add
+ //! initialized source profiles' CVSD/queued wideband SCO and bounded delivery
+-//! receipts. QCA adds explicit acknowledged HCI shutdown. Broader media, physical
++//! receipts. [`voice`] carries one call's narrowband sound for an owner that
++//! shares a Realtek controller with a guest, apart from the transport's own
++//! failures. QCA adds explicit acknowledged HCI shutdown. Broader media, physical
+ //! suspend/resume, hotplug reattachment and guest USB forwarding remain separate.
+ //!
+ //! Receive requests remain posted while idle; polling never waits for radio
+@@ -59,7 +61,7 @@
+ 
+ pub use binding::{Binding, CLASS};
+ pub use firmware::FirmwareReceipt;
+-pub use host::Host;
++pub use host::{Host, voice};
+ pub use initialization::{InitializationError, InitializationReport, Setup};
+ pub use shutdown::{Plan as ShutdownPlan, Shutdown};
+ 
+--- a/crates/stela-soc/src/machine/usb.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/machine/usb.rs	2026-12-26 03:57:50
+@@ -366,6 +366,47 @@
+         }
+     }
+ 
++    /// Offer the guest call audio through its lent Bluetooth controller
++    /// (`--bluetooth-calls`).
++    pub fn bluetooth_offer_calls(&mut self) {
++        if let Some(hci) = self.usb_bluetooth() {
++            hci.offer_calls();
++        }
++    }
++
++    /// The voice link the guest has, while a call is on.
++    pub fn bluetooth_call(&mut self) -> Option<crate::usb::hci::bridge::calls::Link> {
++        self.usb_bluetooth()?.call()
++    }
++
++    /// The host can no longer carry call audio: the voice link ends and
++    /// later ones are refused; the controller stays lent.
++    pub fn bluetooth_calls_failed(&mut self) {
++        if let Some(hci) = self.usb_bluetooth() {
++            hci.calls_failed();
++        }
++    }
++
++    /// One synchronous frame of the host's controller for the guest's,
++    /// `None` for a lost one.
++    pub fn bluetooth_call_deliver(&mut self, frame: Option<&[u8]>) {
++        if let Some(hci) = self.usb_bluetooth() {
++            hci.deliver_call(frame);
++        }
++    }
++
++    /// The next samples the guest sent for its voice link.
++    pub fn bluetooth_call_take(&mut self) -> Option<[u8; crate::usb::hci::sco::PACKET_DATA]> {
++        self.usb_bluetooth()?.take_call()
++    }
++
++    /// The voice links' packet counts.
++    pub fn bluetooth_call_counters(&mut self) -> crate::usb::hci::sco::Counters {
++        self.usb_bluetooth()
++            .map(|hci| hci.call_counters())
++            .unwrap_or_default()
++    }
++
+     /// The Bluetooth packets captured since they were last taken.
+     pub fn bluetooth_captured(&mut self) -> Vec<UsbBluetoothCaptured> {
+         self.usb_bluetooth()
+--- a/crates/stela-soc/src/usb/hci/bridge/calls.rs	1969-12-31 18:00:00
++++ b/crates/stela-soc/src/usb/hci/bridge/calls.rs	2026-12-26 03:57:50
+@@ -0,0 +1,259 @@
++//! Call audio (`--bluetooth-calls`): which synchronous connections (SCO,
++//! eSCO) of the host's controller the guest may have, and the one it has.
++//!
++//! Off unless the owner offers it ([`Calls::offer`]), and then the bridge
++//! refuses every voice link as it always has. Offered, the guest may set up
++//! or accept one voice link at a time, whose data are 16-bit linear samples
++//! at 8 kHz, which the controller codes as CVSD: 16 bytes a millisecond each
++//! way. A wideband (mSBC) link is refused: Apple's module codes mSBC in the
++//! controller, and the lent one is not known to, so its data would not be
++//! what the guest expects.
++//!
++//! This decides and follows; the audio itself crosses in `super::super::sco`.
++use super::{
++    ACL_LINK, CONNECTION_COMPLETE, DISCONNECTION_COMPLETE, SYNCHRONOUS_CONNECTION_COMPLETE,
++    address_at, handle, policy,
++};
++use crate::usb::hci::sco::PACKET_DATA;
++use alloc::vec::Vec;
++
++/// Unsupported Feature or Parameter Value (Vol 1 Part F 1.3).
++pub const UNSUPPORTED: u8 = 0x11;
++/// Remote User Terminated Connection, a reason Disconnect allows (7.1.6).
++const TERMINATED: u8 = 0x13;
++/// CVSD, in Synchronous Connection Complete's Air_Mode (7.7.35).
++const CVSD: u8 = 0x02;
++/// The Voice_Setting bits that matter here (Vol 4 Part E 6.12) and their
++/// values for signed 16-bit linear samples coded as CVSD on the air. The
++/// others are the linear PCM bit position, unused over USB.
++const VOICE_MASK: u16 = 0x03e3;
++const CVSD_16_BIT: u16 = 0x0060;
++/// The bandwidths that are 64 kbit/s: 8000 bytes a second, and "don't care".
++const BANDWIDTHS: [u32; 2] = [8000, u32::MAX];
++
++/// The voice link the guest has.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Link {
++    pub handle: u16,
++    /// Another number for each link of the boot, so that a link that closed
++    /// and one that opened with its handle are told apart.
++    pub generation: u32,
++}
++
++/// What a connection event says of voice links.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Change {
++    None,
++    Opened(u16),
++    Closed(u16),
++    /// The controller opened one that cannot be carried: disconnect it.
++    Unwanted(u16),
++}
++
++#[derive(Debug, Clone, Default)]
++pub struct Calls {
++    /// Whether the guest is shown and given voice links.
++    offered: bool,
++    /// Whether the owner said it can no longer carry them.
++    failed: bool,
++    /// The controller's synchronous packet length and count, once read.
++    buffers: Option<(u8, u16)>,
++    /// The default voice setting the guest wrote since the last reset.
++    setting: Option<u16>,
++    /// Set up, accepted, but not yet complete.
++    connecting: bool,
++    link: Option<Link>,
++    /// The ACL connection under the link, which ends with it.
++    over: Option<u16>,
++    /// The peers of the classic connections open, by handle.
++    peers: Vec<(u16, [u8; 6])>,
++    generation: u32,
++}
++
++fn sixteen(p: &[u8], at: usize) -> Option<u16> {
++    Some(u16::from_le_bytes(p.get(at..at + 2)?.try_into().ok()?))
++}
++
++fn bandwidth(p: &[u8], at: usize) -> bool {
++    p.get(at..at + 4)
++        .and_then(|b| b.try_into().ok())
++        .is_some_and(|b| BANDWIDTHS.contains(&u32::from_le_bytes(b)))
++}
++
++impl Calls {
++    pub fn offer(&mut self) {
++        self.offered = true;
++    }
++
++    pub fn offered(&self) -> bool {
++        self.offered
++    }
++
++    /// Whether the guest is shown voice: not once it is known that no link
++    /// can be carried.
++    pub fn shown(&self) -> bool {
++        self.offered && !self.failed && self.buffers.is_none_or(Self::usable)
++    }
++
++    fn usable((length, count): (u8, u16)) -> bool {
++        usize::from(length) >= PACKET_DATA && count > 0
++    }
++
++    /// The owner can no longer carry voice: no link from now on.
++    pub fn fail(&mut self) {
++        self.failed = true;
++    }
++
++    pub fn link(&self) -> Option<Link> {
++        self.link
++    }
++
++    /// Whether a peer's request for a voice link goes to the guest.
++    pub fn takes(&self) -> bool {
++        self.ready() && self.link.is_none() && !self.connecting
++    }
++
++    fn ready(&self) -> bool {
++        self.offered && !self.failed && self.buffers.is_some_and(Self::usable)
++    }
++
++    /// Read Buffer Size's returns from the controller.
++    pub fn buffers(&mut self, returns: &[u8]) {
++        if let &[_, _, length, _, _, low, high] = returns {
++            self.buffers = Some((length, u16::from_le_bytes([low, high])));
++        }
++    }
++
++    /// The controller answered the guest's Write Voice Setting.
++    pub fn wrote_setting(&mut self, parameters: &[u8]) {
++        self.setting = sixteen(parameters, 0);
++    }
++
++    /// The status `packet`, a command of [`policy::VOICE`], is refused with
++    /// here, if it is: only a link that can be carried goes to the
++    /// controller.
++    pub fn refuses(&self, packet: &[u8]) -> Option<u8> {
++        let p = packet.get(3..)?;
++        let (at, setting) = match super::opcode(packet) {
++            policy::SETUP_VOICE => (2, 12),
++            policy::ACCEPT_VOICE => (6, 16),
++            _ => return None,
++        };
++        if !self.takes() {
++            return Some(policy::LIMITED_RESOURCES);
++        }
++        let carried = bandwidth(p, at)
++            && bandwidth(p, at + 4)
++            && sixteen(p, setting).is_some_and(|s| s & VOICE_MASK == CVSD_16_BIT);
++        (!carried).then_some(UNSUPPORTED)
++    }
++
++    /// The controller took `opcode`, one of [`policy::VOICE`].
++    pub fn took(&mut self, opcode: u16, parameters: &[u8]) {
++        match opcode {
++            policy::SETUP_VOICE => {
++                self.connecting = true;
++                self.over = sixteen(parameters, 0).map(|h| h & 0x0fff);
++            }
++            policy::ACCEPT_VOICE => {
++                self.connecting = true;
++                self.over = None;
++            }
++            _ => {}
++        }
++    }
++
++    /// Follows a connection event of the controller.
++    pub fn event(&mut self, event: &[u8]) -> Change {
++        if !self.offered {
++            return Change::None;
++        }
++        let (status, open, carried) = match *event {
++            [
++                SYNCHRONOUS_CONNECTION_COMPLETE,
++                17,
++                status,
++                low,
++                high,
++                ..,
++                air_mode,
++            ] => (status, handle(low, high), air_mode == CVSD),
++            // A SCO link accepted with Accept Connection Request: its coding
++            // is the default voice setting's.
++            [CONNECTION_COMPLETE, 11, status, low, high, .., 0, _] => (
++                status,
++                handle(low, high),
++                self.setting.is_some_and(|s| s & VOICE_MASK == CVSD_16_BIT),
++            ),
++            [CONNECTION_COMPLETE, 11, 0, low, high, .., ACL_LINK, _] => {
++                let open = handle(low, high);
++                self.peers.retain(|(known, _)| *known != open);
++                self.peers
++                    .extend(address_at(event, 5).map(|peer| (open, peer)));
++                return Change::None;
++            }
++            [DISCONNECTION_COMPLETE, 4, 0, low, high, _] => {
++                return self.closed(handle(low, high));
++            }
++            _ => return Change::None,
++        };
++        self.connecting = false;
++        if status != 0 {
++            return Change::None;
++        }
++        if !carried || self.link.is_some() || !self.ready() {
++            return Change::Unwanted(open);
++        }
++        let peer = address_at(event, 5);
++        self.over = self
++            .peers
++            .iter()
++            .find(|(_, known)| Some(*known) == peer)
++            .map(|(under, _)| *under)
++            .or(self.over);
++        self.generation = self.generation.wrapping_add(1);
++        self.link = Some(Link {
++            handle: open,
++            generation: self.generation,
++        });
++        Change::Opened(open)
++    }
++
++    fn closed(&mut self, closed: u16) -> Change {
++        self.peers.retain(|(known, _)| *known != closed);
++        // A connection's end ends its voice link; the controller says so
++        // first (7.1.6), but audio must not outlive it should it not.
++        if self.over == Some(closed) {
++            self.connecting = false;
++            self.over = None;
++        } else if self.link.is_none_or(|link| link.handle != closed) {
++            return Change::None;
++        }
++        match self.link.take() {
++            Some(link) => Change::Closed(link.handle),
++            None => Change::None,
++        }
++    }
++
++    /// Every link is gone: a reset, a new configuration or the fallback.
++    /// The link that was open.
++    pub fn clear(&mut self) -> Option<Link> {
++        self.connecting = false;
++        self.over = None;
++        self.setting = None;
++        self.peers.clear();
++        self.link.take()
++    }
++
++    /// The Disconnect command that ends the voice link `open`.
++    pub fn disconnect(open: u16) -> policy::ChipCommand {
++        policy::disconnect_voice(open, TERMINATED)
++    }
++}
++
++/// The peer an Accept Synchronous Connection Request names.
++pub fn accepts(packet: &[u8]) -> Option<[u8; 6]> {
++    (super::opcode(packet) == policy::ACCEPT_VOICE)
++        .then(|| address_at(packet, 3))
++        .flatten()
++}
+--- a/crates/stela-soc/src/usb/hci/bridge/chip.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/hci/bridge/chip.rs	2026-12-26 03:57:50
+@@ -807,6 +807,9 @@
+             }
+             0x0807 | 0x0810 | 0x0415 | 0x0c53 => vec![self.status(opcode, SUCCESS)],
+             0x0433 | 0x0c60 => self.ok(opcode, &p[..6]),
++            // Setup and Accept Synchronous Connection: the test says how the
++            // link completes.
++            0x0428 | 0x0429 => vec![self.status(opcode, SUCCESS)],
+             // Reject Synchronous Connection Request: the voice link the
+             // peer asked for completes with the reason.
+             0x042a => {
+--- a/crates/stela-soc/src/usb/hci/bridge/notes.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/hci/bridge/notes.rs	2026-12-26 03:57:50
+@@ -289,6 +289,28 @@
+     ))
+ }
+ 
++/// The line for a call's voice link that opened or closed. The call's audio
++/// is never logged.
++pub fn voice(open: bool) -> Note {
++    Note(
++        if open {
++            "voice: a call's audio link opened: macOS and the headset exchange 8 kHz sound"
++        } else {
++            "voice: the call's audio link closed"
++        }
++        .into(),
++    )
++}
++
++/// The line for a voice link the guest asked for and was refused with
++/// `status`.
++pub fn voice_not_carried(status: u8) -> Note {
++    Note(format!(
++        "voice: macOS asked for an audio link that is not carried (wideband, a second one, or \
++         after a failure): refused with status {status:#04x}"
++    ))
++}
++
+ /// The line for the connections' data so far.
+ pub fn data(acl: &acl::Counters) -> Note {
+     Note(format!(
+--- a/crates/stela-soc/src/usb/hci/bridge/policy.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/hci/bridge/policy.rs	2026-12-26 03:57:50
+@@ -30,9 +30,11 @@
+ //! - host flow control: controller-to-host flow control stays off in the
+ //!   host's controller, as Linux leaves it, and the USB queues push back;
+ //! - LE advertising: the guest is the central of its mice and keyboards;
+-//! - synchronous (SCO, eSCO) links, which the function does not carry: a
+-//!   peer's request for one is refused on the controller ([`reject_voice`])
+-//!   and never reaches the guest, and their features stay hidden;
++//! - synchronous (SCO, eSCO) links, unless the owner offers call audio
++//!   (`super::calls`): a peer's request for one is refused on the controller
++//!   ([`reject_voice`]) and never reaches the guest, and their features stay
++//!   hidden. Offered, [`VOICE`]'s commands are lent too ([`voice`]) and
++//!   [`show_voice`] adds what they need to the capabilities;
+ //! - every other command no list names: its Supported Commands bit stays
+ //!   the model's, clear.
+ //!
+@@ -356,6 +358,26 @@
+ /// Reject Synchronous Connection Request (Vol 4 Part E 7.1.28): the
+ /// bridge's own command, refusing a peer's voice link.
+ pub const REJECT_VOICE: u16 = 0x042a;
++/// Setup and Accept Synchronous Connection (7.1.26, 7.1.27).
++pub const SETUP_VOICE: u16 = 0x0428;
++pub const ACCEPT_VOICE: u16 = 0x0429;
++/// The commands lent only while call audio is offered (opcode, Supported
++/// Commands octet and bit, parameter length), each answered by Command
++/// Status.
++pub const VOICE: &[(u16, u8, u8, u8)] = &[
++    (SETUP_VOICE, 16, 3, 17),
++    (ACCEPT_VOICE, 16, 4, 21),
++    (REJECT_VOICE, 16, 5, 7),
++];
++/// The LMP features of page 0 shown only while call audio is offered, those
++/// the controller has (Vol 2 Part C 3.3): SCO, HV2 and HV3 packets (bits
++/// 11-13), CVSD (16), EV3, EV4 and EV5 packets (31-33), EDR eSCO at 2 and
++/// 3 Mb/s and its 3-slot packets (45-47). Transparent data (19), which
++/// wideband speech needs, is not here.
++pub const VOICE_FEATURES: [u8; 8] = [0, 0x38, 0x01, 0x80, 0x03, 0xe0, 0, 0];
++/// Disconnect (7.1.6), which the bridge sends for a voice link it cannot
++/// carry.
++const DISCONNECT: u16 = 0x0406;
+ /// Connection Rejected due to Limited Resources (Vol 1 Part F 1.3), one of
+ /// the three reasons 7.1.28 allows: the function has no synchronous pipe to
+ /// carry the voice.
+@@ -373,8 +395,13 @@
+         assert!(SCAN[i].0 >> 10 != VENDOR_GROUP);
+         i += 1;
+     }
+-    assert!(REJECT_VOICE >> 10 != VENDOR_GROUP);
++    assert!(DISCONNECT >> 10 != VENDOR_GROUP);
+     let mut i = 0;
++    while i < VOICE.len() {
++        assert!(VOICE[i].0 >> 10 != VENDOR_GROUP);
++        i += 1;
++    }
++    let mut i = 0;
+     while i < LENT.len() {
+         assert!(LENT[i].0 >> 10 != VENDOR_GROUP);
+         let mut j = 0;
+@@ -387,9 +414,10 @@
+ };
+ 
+ /// A command the host's controller may be sent: a standard command on
+-/// [`FORWARDED`], [`LENT`] or [`SCAN`], or the bridge's refusal of a voice
+-/// link, never a vendor one. [`forward`], [`scan_command`] and
+-/// [`reject_voice`] are its only makers.
++/// [`FORWARDED`], [`LENT`], [`VOICE`] or [`SCAN`], or the bridge's refusal
++/// or end of a voice link, never a vendor one. [`forward`], [`voice`],
++/// [`scan_command`], [`reject_voice`] and [`disconnect_voice`] are its only
++/// makers.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct ChipCommand(Vec<u8>);
+ 
+@@ -435,6 +463,62 @@
+         return None;
+     }
+     Some((ChipCommand(packet.to_vec()), kind))
++}
++
++/// Whether `opcode` is one of [`VOICE`]'s.
++pub fn is_voice(opcode: u16) -> bool {
++    VOICE.iter().any(|entry| entry.0 == opcode)
++}
++
++/// As [`forward`], for the commands of [`VOICE`].
++pub fn voice(packet: &[u8]) -> Option<(ChipCommand, Forward)> {
++    let opcode = u16::from_le_bytes([*packet.first()?, *packet.get(1)?]);
++    let &(_, _, _, length) = VOICE.iter().find(|entry| entry.0 == opcode)?;
++    (packet.len() == 3 + usize::from(length) && packet[2] == length)
++        .then(|| (ChipCommand(packet.to_vec()), Forward::Lent(Shape::Status)))
++}
++
++/// Adds what call audio needs to `returns`, the guest's merged answer to a
++/// capability read (`opcode`, `parameters`), as far as the controller's own
++/// answer `chip` has it.
++pub fn show_voice(opcode: u16, parameters: &[u8], chip: &[u8], returns: &mut [u8]) {
++    if chip.len() != returns.len() {
++        return;
++    }
++    let features = match (opcode, parameters) {
++        (0x1002, _) if returns.len() == 64 => {
++            for &(_, octet, bit, _) in VOICE {
++                let octet = usize::from(octet);
++                returns[octet] |= chip[octet] & 1 << bit;
++            }
++            return;
++        }
++        // The synchronous packets' length and count.
++        (0x1005, _) if returns.len() == 7 => {
++            returns[2] = chip[2];
++            returns[5..].copy_from_slice(&chip[5..]);
++            return;
++        }
++        (0x1003, _) => 0,
++        (READ_EXTENDED_FEATURES, &[0]) => 2,
++        _ => return,
++    };
++    for ((shown, chip), allow) in returns[features..]
++        .iter_mut()
++        .zip(&chip[features..])
++        .zip(VOICE_FEATURES)
++    {
++        *shown |= chip & allow;
++    }
++}
++
++/// The bridge's end of the voice link `handle`: Disconnect, with `reason`.
++pub fn disconnect_voice(handle: u16, reason: u8) -> ChipCommand {
++    let mut packet = DISCONNECT.to_le_bytes().to_vec();
++    packet.push(3);
++    packet.extend_from_slice(&handle.to_le_bytes());
++    packet.push(reason);
++    ChipCommand(packet)
+ }
+ 
+ /// The guest's answer to `packet`, a whole command of [`LENT`] in `shape`,
+--- a/crates/stela-soc/src/usb/hci/bridge/replay/calls.rs	1969-12-31 18:00:00
++++ b/crates/stela-soc/src/usb/hci/bridge/replay/calls.rs	2026-12-26 03:57:50
+@@ -0,0 +1,483 @@
++//! Call audio through the bridge and the function, against the scripted
++//! controller.
++use super::super::super::{ACL_IN, ACL_OUT, SCO_IN, SCO_OUT};
++use super::*;
++use crate::usb::control::SET_INTERFACE;
++use alloc::string::String;
++
++const PEER: [u8; 6] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
++const ACL: u16 = 0x0031;
++const VOICE: u16 = 0x0102;
++
++/// Setup Synchronous Connection as bluetoothd sends it, with `setting`.
++fn setup_voice(setting: u16) -> Vec<u8> {
++    let mut p = ACL.to_le_bytes().to_vec();
++    p.extend_from_slice(&8000u32.to_le_bytes());
++    p.extend_from_slice(&8000u32.to_le_bytes());
++    p.extend_from_slice(&26u16.to_le_bytes());
++    p.extend_from_slice(&setting.to_le_bytes());
++    p.extend_from_slice(&[2, 0xbe, 0x02]);
++    packet(0x0428, &p)
++}
++
++fn accept_voice(setting: u16) -> Vec<u8> {
++    let mut p = PEER.to_vec();
++    p.extend_from_slice(&8000u32.to_le_bytes());
++    p.extend_from_slice(&u32::MAX.to_le_bytes());
++    p.extend_from_slice(&[0xff, 0xff]);
++    p.extend_from_slice(&setting.to_le_bytes());
++    p.extend_from_slice(&[0xff, 0x3f, 0]);
++    packet(0x0429, &p)
++}
++
++fn voice_complete(status: u8, handle: u16, air_mode: u8) -> Vec<u8> {
++    let mut e = vec![0x2c, 17, status];
++    e.extend_from_slice(&handle.to_le_bytes());
++    e.extend_from_slice(&PEER);
++    e.extend_from_slice(&[2, 12, 2, 60, 0, 60, 0, air_mode]);
++    e
++}
++
++fn ended(handle: u16) -> Vec<u8> {
++    let [low, high] = handle.to_le_bytes();
++    vec![0x05, 4, 0, low, high, 0x13]
++}
++
++fn voice_request() -> Vec<u8> {
++    let mut e = vec![0x04, 10];
++    e.extend_from_slice(&PEER);
++    e.extend_from_slice(&[0x04, 0x04, 0x24, 2]);
++    e
++}
++
++fn sco(handle: u16, data: &[u8]) -> Vec<u8> {
++    let mut packet = handle.to_le_bytes().to_vec();
++    packet.push(data.len() as u8);
++    packet.extend_from_slice(data);
++    packet
++}
++
++/// A guest past bluetoothd's start-up and with a connection to the headset.
++fn rig(calls: bool) -> Rig {
++    let mut rig = Rig::new(Chip::new());
++    if calls {
++        rig.hci.offer_calls();
++    }
++    for command in commands(BRING_UP) {
++        rig.command(&command);
++    }
++    let mut open = vec![0x03, 11, 0];
++    open.extend_from_slice(&ACL.to_le_bytes());
++    open.extend_from_slice(&PEER);
++    open.extend_from_slice(&[1, 0]);
++    rig.chip.inject(open.clone());
++    assert!(rig.run(2).contains(&open));
++    rig
++}
++
++fn alternate(rig: &mut Rig, setting: u16) {
++    transfer(&mut rig.hci, setup(0x01, SET_INTERFACE, setting, 1, 0), &[]).unwrap();
++}
++
++/// A call the guest set up.
++fn call() -> Rig {
++    let mut rig = rig(true);
++    rig.command(&setup_voice(0x0060));
++    rig.chip.inject(voice_complete(0, VOICE, 2));
++    assert!(rig.run(2).contains(&voice_complete(0, VOICE, 2)));
++    alternate(&mut rig, 2);
++    assert_eq!(rig.hci.call().unwrap().handle, VOICE);
++    rig
++}
++
++fn frame_in(rig: &mut Rig) -> Reply {
++    let mut frame = [0; 17];
++    rig.hci.packet(SCO_IN, Token::In, &mut frame).unwrap()
++}
++
++fn say(rig: &mut Rig, byte: u8) {
++    for frame in sco(VOICE, &[byte; 48]).chunks(17) {
++        let mut frame = frame.to_vec();
++        let sent = rig.hci.packet(SCO_OUT, Token::Out, &mut frame).unwrap();
++        assert_eq!(sent, Reply::Ack(17));
++    }
++}
++
++fn answer(events: &[Vec<u8>], op: u16) -> Vec<u8> {
++    events.iter().find(|e| answers(e, op)).unwrap().clone()
++}
++
++/// Without the option nothing differs: no voice command, feature or buffer,
++/// the guest's own voice commands unknown and never forwarded, a peer's
++/// refused, and the endpoints answer nothing.
++#[test]
++fn without_the_option_the_guest_has_no_voice() {
++    let mut rig = rig(false);
++    let sent = rig.chip.received.len();
++    for command in [setup_voice(0x0060), accept_voice(0x0060)] {
++        let op = opcode(&command);
++        let got = answer(&rig.command(&command), op);
++        assert_eq!(got, Model::new(ADDRESS).command(&command, 0)[0]);
++    }
++    assert_eq!(rig.chip.received.len(), sent);
++    let commands = answer(&rig.command(&packet(0x1002, &[])), 0x1002);
++    assert_eq!(commands[6 + 16] & 0x38, 0);
++    let buffers = answer(&rig.command(&packet(0x1005, &[])), 0x1005);
++    assert_eq!(buffers[6..], [0xfd, 0x03, 0, 6, 0, 0, 0]);
++    alternate(&mut rig, 2);
++    assert_eq!(frame_in(&mut rig), Reply::Stall);
++    let mut frame = [0; 17];
++    let out = rig.hci.packet(SCO_OUT, Token::Out, &mut frame).unwrap();
++    assert_eq!(out, Reply::Stall);
++    rig.chip.inject(voice_request());
++    assert!(rig.run(20).is_empty());
++    assert_eq!(rig.chip.opcodes().last(), Some(&0x042a));
++    rig.hci.calls_failed();
++    assert_eq!(rig.hci.call(), None);
++}
++
++/// With it the guest is shown exactly the voice commands, narrowband
++/// features and buffers the controller has, and nothing else changes.
++#[test]
++fn the_option_shows_the_controllers_narrowband_voice_and_no_more() {
++    let (mut off, mut on) = (rig(false), rig(true));
++    for (command, adds) in [
++        (packet(0x1002, &[]), vec![(16, 0x38)]),
++        (
++            packet(0x1003, &[]),
++            vec![(1, 0x38), (2, 0x01), (3, 0x80), (4, 0x03), (5, 0xe0)],
++        ),
++        (
++            packet(0x1004, &[0]),
++            vec![(3, 0x38), (4, 0x01), (5, 0x80), (6, 0x03), (7, 0xe0)],
++        ),
++        (packet(0x1004, &[1]), vec![]),
++        (packet(0x1005, &[]), vec![(2, 0xff), (5, 12)]),
++        (packet(0x1001, &[]), vec![]),
++        (packet(0x2003, &[]), vec![]),
++    ] {
++        let op = opcode(&command);
++        let mut expected = answer(&off.command(&command), op);
++        for (octet, bits) in adds {
++            assert_eq!(expected[6 + octet] & bits, 0, "{op:#06x}");
++            expected[6 + octet] |= bits;
++        }
++        assert_eq!(answer(&on.command(&command), op), expected, "{op:#06x}");
++    }
++    // And only what the controller has.
++    let mut bare = Chip::new();
++    bare.commands[16] &= !0x08;
++    bare.features[5] &= !0x80;
++    let mut rig = Rig::new(bare);
++    rig.hci.offer_calls();
++    let commands = answer(&rig.command(&packet(0x1002, &[])), 0x1002);
++    assert_eq!(commands[6 + 16] & 0x38, 0x30);
++    let features = answer(&rig.command(&packet(0x1003, &[])), 0x1003);
++    assert_eq!(features[6 + 5] & 0xe0, 0x60);
++}
++
++#[test]
++fn a_calls_sound_crosses_both_ways_and_stops_with_it() {
++    let mut rig = call();
++    assert_eq!(rig.chip.received.last(), Some(&setup_voice(0x0060)));
++    assert_eq!(frame_in(&mut rig), Reply::Nak);
++    rig.hci.deliver_call(Some(&sco(VOICE, &[7; 48])));
++    for _ in 0..3 {
++        assert_eq!(frame_in(&mut rig), Reply::Ack(17));
++    }
++    assert_eq!(frame_in(&mut rig), Reply::Nak);
++    say(&mut rig, 9);
++    assert_eq!(rig.hci.take_call(), Some([9; 48]));
++    // Held in both directions when the guest hangs up.
++    say(&mut rig, 9);
++    rig.hci.deliver_call(Some(&sco(VOICE, &[7; 48])));
++    let [low, high] = VOICE.to_le_bytes();
++    rig.chip.inject(ended(VOICE));
++    assert!(rig.run(2).contains(&ended(VOICE)));
++    assert_eq!(rig.hci.call(), None);
++    assert_eq!(rig.hci.take_call(), None);
++    rig.hci.deliver_call(Some(&sco(VOICE, &[7; 48])));
++    assert_eq!(frame_in(&mut rig), Reply::Nak);
++    // The guest's own Disconnect of a voice link goes to the controller.
++    rig.command(&packet(0x0406, &[low, high, 0x13]));
++    assert_eq!(rig.chip.opcodes().last(), Some(&0x0406));
++}
++
++#[test]
++fn a_headsets_request_reaches_the_guest_which_accepts_it() {
++    let mut rig = rig(true);
++    rig.chip.inject(voice_request());
++    assert_eq!(rig.run(2), [voice_request()]);
++    let taken = answer(&rig.command(&accept_voice(0x0060)), 0x0429);
++    assert_eq!(taken[2], 0);
++    rig.chip.inject(voice_complete(0, VOICE, 2));
++    rig.run(2);
++    let first = rig.hci.call().unwrap();
++    // A second voice link, asked for or set up, is refused.
++    rig.chip.inject(voice_request());
++    assert!(rig.run(20).is_empty());
++    assert_eq!(rig.chip.opcodes().last(), Some(&0x042a));
++    let sent = rig.chip.received.len();
++    let refused = answer(&rig.command(&setup_voice(0x0060)), 0x0428);
++    assert_eq!(refused, [0x0f, 4, 0x0d, 1, 0x28, 0x04]);
++    assert_eq!(rig.chip.received.len(), sent);
++    // The next call with the same handle is another one.
++    rig.chip.inject(ended(VOICE));
++    rig.run(2);
++    rig.command(&setup_voice(0x0060));
++    rig.chip.inject(voice_complete(0, VOICE, 2));
++    rig.run(2);
++    assert_ne!(rig.hci.call().unwrap(), first);
++}
++
++/// Wideband is refused before it reaches the controller, and the headset's
++/// request it answered is refused there, its end hidden; a failed set-up and
++/// one of another coding leave no call.
++#[test]
++fn a_voice_link_that_cannot_be_carried_is_refused() {
++    let mut rig = rig(true);
++    let sent = rig.chip.received.len();
++    for setting in [0x0063, 0x0003, 0x0043, 0x0040, 0x0061, 0x0160] {
++        let refused = answer(&rig.command(&setup_voice(setting)), 0x0428);
++        assert_eq!(refused, [0x0f, 4, 0x11, 1, 0x28, 0x04], "{setting:#06x}");
++    }
++    assert_eq!(rig.chip.received.len(), sent);
++    rig.chip.inject(voice_request());
++    rig.run(2);
++    let refused = answer(&rig.command(&accept_voice(0x0063)), 0x0429);
++    assert_eq!(refused[2], 0x11);
++    assert!(rig.run(20).is_empty());
++    assert_eq!(rig.chip.opcodes().last(), Some(&0x042a));
++    // Then narrowband works, once it does.
++    rig.command(&setup_voice(0x0060));
++    rig.chip.inject(voice_complete(0x10, 0, 2));
++    assert_eq!(rig.run(2), [voice_complete(0x10, 0, 2)]);
++    assert_eq!(rig.hci.call(), None);
++    rig.command(&setup_voice(0x0060));
++    rig.chip.inject(voice_complete(0, VOICE, 3));
++    rig.run(2);
++    assert_eq!(rig.hci.call(), None);
++    let [low, high] = VOICE.to_le_bytes();
++    let end = packet(0x0406, &[low, high, 0x13]);
++    assert_eq!(rig.chip.received.last(), Some(&end));
++    assert_eq!(rig.hci.fallback(), None);
++}
++
++/// A controller that does not know the command says so with Command
++/// Complete: the call fails and nothing else does.
++#[test]
++fn a_controller_that_does_not_know_a_voice_command_stays_lent() {
++    let mut bridge = super::super::Bridge::new(ADDRESS);
++    bridge.offer_calls();
++    let read = packet(0x1005, &[]);
++    bridge.command(&read, 0);
++    let mut buffers = vec![0x0e, 11, 1, 0x05, 0x10, 0];
++    buffers.extend_from_slice(&chip::BUFFERS);
++    bridge.chip_event(&buffers, 1);
++    bridge.command(&setup_voice(0x0060), 2);
++    let steps = bridge.chip_event(&[0x0e, 4, 1, 0x28, 0x04, 0x01], 3);
++    assert_eq!(
++        steps,
++        [super::super::Step::Guest(vec![
++            0x0f, 4, 0x01, 1, 0x28, 0x04
++        ])]
++    );
++    assert_eq!(bridge.fallen(), None);
++}
++
++#[test]
++fn a_controller_without_synchronous_buffers_carries_no_call() {
++    let mut chip = Chip::new();
++    chip.buffers[2] = 0;
++    let mut rig = Rig::new(chip);
++    rig.hci.offer_calls();
++    for command in commands(BRING_UP) {
++        rig.command(&command);
++    }
++    let refused = answer(&rig.command(&setup_voice(0x0060)), 0x0428);
++    assert_eq!(refused[2], 0x0d);
++    // Once its buffers are known the guest is shown no voice.
++    let commands = answer(&rig.command(&packet(0x1002, &[])), 0x1002);
++    assert_eq!(commands[6 + 16] & 0x38, 0);
++}
++
++/// A controller silent to a voice command costs the call alone, the
++/// bridge's own voice commands included.
++#[test]
++fn an_unanswered_voice_command_ends_calls_and_keeps_the_controller() {
++    for own in [false, true] {
++        let mut rig = if own { call() } else { rig(true) };
++        if own {
++            rig.chip.stall = Some((0x0406, 1));
++            rig.hci.calls_failed();
++            rig.run(2100);
++        } else {
++            rig.chip.stall = Some((0x0428, 1));
++            let got = answer(&rig.command(&setup_voice(0x0060)), 0x0428);
++            assert_ne!(got[2], 0);
++        }
++        rig.chip.stall = None;
++        assert_eq!(rig.hci.call(), None);
++        assert_eq!(rig.hci.fallback(), None);
++        assert_eq!(rig.hci.bridge_counters().unwrap().connections, 1);
++        let address = answer(&rig.command(&packet(0x1009, &[])), 0x1009);
++        assert_eq!(address[6..], chip::ADDRESS);
++        // It answers late after all: the link is not kept.
++        rig.chip.inject(voice_complete(0, VOICE + 1, 2));
++        rig.run(2);
++        assert_eq!(rig.hci.call(), None);
++        assert_eq!(rig.chip.opcodes().last(), Some(&0x0406));
++    }
++}
++
++/// A refusal whose end never came does not hide a later call's failure.
++#[test]
++fn a_refusal_the_controller_refused_hides_nothing_later() {
++    for resets in [false, true] {
++        let mut rig = rig(true);
++        rig.chip.refuse = (!resets).then_some((0x042a, 1, 0x02));
++        rig.command(&accept_voice(0x0063));
++        if resets {
++            rig.command(&packet(0x0c03, &[]));
++        }
++        rig.run(1);
++        rig.command(&setup_voice(0x0060));
++        rig.chip.inject(voice_complete(0x10, 0, 2));
++        let events = rig.run(2);
++        assert!(events.contains(&voice_complete(0x10, 0, 2)), "{resets}");
++        let again = answer(&rig.command(&setup_voice(0x0060)), 0x0428);
++        assert_eq!(again[2], 0, "{resets}");
++    }
++}
++
++/// An accepted link ends with its connection, though the controller says
++/// nothing of the link itself.
++#[test]
++fn an_accepted_link_ends_with_its_connection() {
++    let mut rig = rig(true);
++    rig.chip.inject(voice_request());
++    rig.run(2);
++    rig.command(&accept_voice(0x0060));
++    rig.chip.inject(voice_complete(0, VOICE, 2));
++    rig.run(2);
++    assert!(rig.hci.call().is_some());
++    rig.chip.inject(ended(ACL));
++    rig.run(2);
++    assert_eq!(rig.hci.call(), None);
++}
++
++/// Everything that ends the session, the connection or the controller ends
++/// the call, and no sound comes after.
++#[test]
++fn nothing_ends_a_session_and_leaves_its_call() {
++    type End = fn(&mut Rig);
++    let ends: [(End, bool); 5] = [
++        (|rig| rig.chip.inject(ended(ACL)), false),
++        (
++            |rig| {
++                rig.command(&packet(0x0c03, &[]));
++            },
++            false,
++        ),
++        (|rig| rig.hci.reset().unwrap(), false),
++        (|rig| rig.hci.host_failed(), true),
++        (|rig| rig.chip.inject(vec![0x10, 1, 0]), true),
++    ];
++    for (index, (end, tells)) in ends.into_iter().enumerate() {
++        let mut rig = call();
++        say(&mut rig, 9);
++        rig.hci.deliver_call(Some(&sco(VOICE, &[7; 48])));
++        end(&mut rig);
++        let events = rig.run(2);
++        assert_eq!(rig.hci.call(), None, "{index}");
++        assert_eq!(rig.hci.take_call(), None, "{index}");
++        rig.hci.deliver_call(Some(&sco(VOICE, &[7; 48])));
++        assert!(!matches!(frame_in(&mut rig), Reply::Ack(_)), "{index}");
++        // The fallback ends the voice link before its connection.
++        if tells {
++            let ends: Vec<_> = events
++                .iter()
++                .filter(|e| e[0] == 0x05)
++                .map(|e| u16::from_le_bytes([e[3], e[4]]))
++                .collect();
++            assert_eq!(ends, [VOICE, ACL], "{index}");
++        }
++    }
++}
++
++/// The owner cannot carry it any more: the call ends on the controller,
++/// later ones are refused, and the connection's data go on.
++#[test]
++fn a_failed_carrier_ends_calls_and_nothing_else() {
++    let mut rig = call();
++    rig.hci.calls_failed();
++    rig.turn();
++    let [low, high] = VOICE.to_le_bytes();
++    let end = packet(0x0406, &[low, high, 0x13]);
++    assert_eq!(rig.chip.received.last(), Some(&end));
++    rig.chip.inject(ended(VOICE));
++    assert!(rig.run(2).contains(&ended(VOICE)));
++    let refused = answer(&rig.command(&setup_voice(0x0060)), 0x0428);
++    assert_eq!(refused[2], 0x0d);
++    rig.chip.inject(voice_request());
++    assert!(rig.run(20).is_empty());
++    assert_eq!(rig.hci.fallback(), None);
++    assert_eq!(rig.hci.bridge_counters().unwrap().connections, 1);
++}
++
++/// Music's packets cross during a call as they do without one.
++#[test]
++fn music_and_input_data_cross_unchanged_during_a_call() {
++    let crossed = |mut rig: Rig, talk: bool| {
++        let (mut to_chip, mut to_guest) = (Vec::new(), Vec::new());
++        for n in 0..40u8 {
++            if talk {
++                say(&mut rig, n);
++                rig.hci.deliver_call(Some(&sco(VOICE, &[n; 48])));
++                frame_in(&mut rig);
++            }
++            let mut out = vec![ACL as u8, 0x20, 5, 0, 1, 0, 0x41, 0, n];
++            let sent = rig.hci.packet(ACL_OUT, Token::Out, &mut out);
++            assert_eq!(sent.unwrap(), Reply::Ack(9));
++            let data = vec![ACL as u8, 0x20, 5, 0, 1, 0, 0x41, 0, n];
++            rig.chip.inject_acl(data);
++            let [low, high] = ACL.to_le_bytes();
++            rig.chip.inject(vec![0x13, 5, 1, low, high, 1, 0]);
++            to_guest.push(rig.run(1));
++            let mut data = [0; 512];
++            let got = rig.hci.packet(ACL_IN, Token::In, &mut data).unwrap();
++            to_guest.push(vec![match got {
++                Reply::Ack(n) => data[..n].to_vec(),
++                _ => vec![],
++            }]);
++            to_chip.push(rig.chip.acl.len());
++        }
++        (to_chip, rig.chip.acl.clone(), to_guest)
++    };
++    let without = crossed(rig(false), false);
++    assert_eq!(without.1.len(), 40);
++    assert_eq!(crossed(call(), true), without);
++}
++
++/// The capture, the trace and the notes hold none of a call's sound.
++#[test]
++fn a_calls_sound_is_in_no_log() {
++    let mut rig = rig(true);
++    rig.hci.capture();
++    rig.command(&setup_voice(0x0060));
++    rig.chip.inject(voice_complete(0, VOICE, 2));
++    rig.run(2);
++    alternate(&mut rig, 2);
++    rig.hci.take_captured();
++    rig.hci.take_trace();
++    for _ in 0..30 {
++        say(&mut rig, 0xc7);
++        rig.hci.deliver_call(Some(&sco(VOICE, &[0xc7; 48])));
++        frame_in(&mut rig);
++        rig.turn();
++    }
++    assert!(rig.hci.take_captured().is_empty());
++    assert!(rig.hci.take_trace().is_empty());
++    let notes: Vec<String> = rig.hci.take_notes().iter().map(|n| n.to_string()).collect();
++    assert_eq!(notes.iter().filter(|n| n.starts_with("voice: ")).count(), 1);
++}
+--- a/crates/stela-soc/src/usb/hci/bridge/replay.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/hci/bridge/replay.rs	2026-12-26 03:57:50
+@@ -26,6 +26,7 @@
+ };
+ use alloc::{string::ToString, vec, vec::Vec};
+ 
++mod calls;
+ mod pairing;
+ 
+ const ADDRESS: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x02];
+--- a/crates/stela-soc/src/usb/hci/bridge.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/hci/bridge.rs	2026-12-26 03:57:50
+@@ -61,6 +61,9 @@
+ //!   request or the link's end. macOS keeps a headset for music, without
+ //!   its microphone, and nothing waits for the Connection Accept Timeout.
+ //!   The guest itself asks for none: no voice command or feature is shown.
++//!   With `--bluetooth-calls` the owner offers voice ([`Bridge::offer_calls`])
++//!   and the guest may have one narrowband voice link at a time ([`calls`]);
++//!   any other is refused as above.
+ //! - Each pairing step that crosses the bridge is a line of its log
+ //!   ([`notes`]), its peer's address masked and no secret named, as are a
+ //!   link's sniff and role changes, each voice link refused, and the
+@@ -75,6 +78,7 @@
+ use core::fmt;
+ 
+ pub mod acl;
++pub mod calls;
+ pub mod l2cap;
+ pub mod link;
+ pub mod notes;
+@@ -378,6 +382,8 @@
+     /// Peers whose voice link the bridge refused, until the link's end,
+     /// which the guest never sees, came.
+     refused_voice: VecDeque<[u8; 6]>,
++    /// Call audio's voice link, when the owner offers one.
++    calls: calls::Calls,
+     /// The guest's packets sent at which the next data line is logged.
+     data_noted: u64,
+     counters: Counters,
+@@ -393,6 +399,7 @@
+ const REMOTE_NAME_REQUEST: u16 = 0x0419;
+ const REMOTE_NAME_REQUEST_CANCEL: u16 = 0x041a;
+ const RESET: u16 = 0x0c03;
++const WRITE_VOICE_SETTING: u16 = 0x0c26;
+ const READ_BUFFER_SIZE: u16 = 0x1005;
+ const READ_BD_ADDR: u16 = 0x1009;
+ const LE_READ_BUFFER_SIZE: u16 = 0x2002;
+@@ -541,6 +548,7 @@
+             noted: 0,
+             own: VecDeque::new(),
+             refused_voice: VecDeque::new(),
++            calls: calls::Calls::default(),
+             data_noted: DATA_NOTED,
+             counters: Counters::default(),
+         }
+@@ -589,11 +597,79 @@
+         self.own.clear();
+         self.running.clear();
+         self.acl.forget();
++        self.end_calls();
+         self.signals.forget();
+         self.credits = 1;
+         self.resync = true;
+     }
+ 
++    /// The owner can carry call audio: the guest is shown voice links and
++    /// may have one ([`calls`]). Before the guest's bring-up, once.
++    pub fn offer_calls(&mut self) {
++        self.calls.offer();
++    }
++
++    /// Whether the guest is offered call audio.
++    pub fn calls_offered(&self) -> bool {
++        self.calls.offered()
++    }
++
++    /// The voice link the guest has.
++    pub fn call(&self) -> Option<calls::Link> {
++        self.calls.link()
++    }
++
++    /// The session's voice links are gone, and with call audio offered the
++    /// refused ones' ends are no longer waited for: one that never came must
++    /// not hide the end of a link the guest sets up later.
++    fn end_calls(&mut self) {
++        self.calls.clear();
++        if self.calls.offered() {
++            self.refused_voice.clear();
++        }
++    }
++
++    /// Whether `pending` is a command of call audio's, whose silence costs
++    /// the call alone. Not offered, a peer's refusal is as every command.
++    fn for_a_call(&self, pending: &Pending) -> bool {
++        self.calls.offered()
++            && (matches!(pending.kind, Kind::Own) || policy::is_voice(pending.opcode))
++    }
++
++    /// The voice command in flight had no answer by its deadline: call audio
++    /// is over for the boot, the guest is told its command failed, and the
++    /// controller stays lent with its credit back, as for a scan step.
++    fn voice_unanswered(&mut self, now: u64) -> Vec<Step> {
++        let Some(pending) = self.pending.take() else {
++            return Vec::new();
++        };
++        self.calls.fail();
++        self.end_calls();
++        self.credits = 1;
++        self.note(Some(Note(alloc::format!(
++            "voice: {:#06x} had no answer in {DEADLINE_MS} ms; calls are off until the next \
++             start and the controller stays lent",
++            pending.opcode
++        ))));
++        let mut steps = guest(pending.shadow);
++        steps.extend(self.next(now));
++        steps
++    }
++
++    /// The owner can no longer carry call audio: the voice link ends, and
++    /// later ones are refused. Everything else goes on.
++    pub fn calls_failed(&mut self, now: u64) -> Vec<Step> {
++        self.calls.fail();
++        if self.fallen.is_some() {
++            return Vec::new();
++        }
++        let Some(link) = self.calls.link() else {
++            return Vec::new();
++        };
++        self.own.push_back(calls::Calls::disconnect(link.handle));
++        self.next(now)
++    }
++
+     /// ACL data from the guest: for one of the controller's connections,
+     /// queued for its buffers ([`acl`]); for any other handle, the
+     /// shadow's, which returns the buffer, as the model does. Whether the
+@@ -707,14 +783,23 @@
+             self.backlog.push_back(packet.to_vec());
+             return Vec::new();
+         }
+-        self.start(packet, now)
++        let mut steps = self.start(packet, now);
++        // A refused voice link leaves the bridge a command of its own.
++        steps.extend(self.next(now));
++        steps
+     }
+ 
+     fn start(&mut self, packet: &[u8], now: u64) -> Vec<Step> {
+         if opcode(packet) == WRITE_BD_ADDR && packet.len() == 3 + 6 {
+             self.written = packet[3..].try_into().ok();
+         }
+-        let route = policy::forward(packet);
++        let voice = self
++            .calls
++            .offered()
++            .then(|| policy::voice(packet))
++            .flatten();
++        let voiced = voice.is_some();
++        let route = policy::forward(packet).or(voice);
+         // A command the model lacks never reaches the shadow: its answer,
+         // should the controller give none, is the refusal.
+         let lent = match route {
+@@ -733,6 +818,13 @@
+         if self.sort_reset(opcode(packet)) {
+             return self.fall_at(Some(opcode(packet)), shadow, Cause::Restarted, now);
+         }
++        if let Some(status) = voiced.then(|| self.calls.refuses(packet)).flatten() {
++            return self.refuse_guest_voice(packet, status);
++        }
++        // The controller drops the call with this: its audio stops first.
++        if opcode(packet) == RESET {
++            self.end_calls();
++        }
+         let accepted = lent.is_none()
+             && shadow
+                 .first()
+@@ -897,21 +989,62 @@
+         if link == ACL_LINK {
+             return None;
+         }
++        // Offered call audio, the guest answers the request itself.
++        if self.calls.takes() {
++            return None;
++        }
+         let peer = address_at(p, 0)?;
+         self.counters.voice_refused += 1;
+         self.note(Some(notes::voice_refused(&peer, link)));
++        self.reject_voice(peer);
++        Some(self.next(now))
++    }
++
++    /// Queues the refusal of `peer`'s voice link, whose end the guest will
++    /// not see.
++    fn reject_voice(&mut self, peer: [u8; 6]) {
+         if self.refused_voice.len() >= REFUSED_VOICE {
+             self.refused_voice.pop_front();
+         }
+         self.refused_voice.push_back(peer);
+         self.own.push_back(policy::reject_voice(peer));
+-        Some(self.next(now))
+     }
+ 
++    /// Waits no longer for the end of the voice link of the peer
++    /// `parameters` begin with.
++    fn forget_refused(&mut self, parameters: &[u8]) {
++        if let Some(peer) = address_at(parameters, 0) {
++            self.refused_voice.retain(|refused| *refused != peer);
++        }
++    }
++
++    /// The guest's Setup or Accept Synchronous Connection for a link that is
++    /// not carried is answered `status` here; the peer it would have
++    /// accepted is refused on the controller.
++    fn refuse_guest_voice(&mut self, packet: &[u8], status: u8) -> Vec<Step> {
++        self.counters.local += 1;
++        self.note(Some(notes::voice_not_carried(status)));
++        if let Some(peer) = calls::accepts(packet) {
++            self.reject_voice(peer);
++        }
++        vec![Step::Guest(vec![
++            COMMAND_STATUS,
++            4,
++            status,
++            1,
++            packet[0],
++            packet[1],
++        ])]
++    }
++
+     /// Whether `event` ends a voice link the bridge refused (its Connection
+     /// Complete of an SCO link, or Synchronous Connection Complete), which
+     /// the guest, never told of the request, does not get.
+     fn ends_refused_voice(&mut self, event: &[u8]) -> bool {
++        // Offered call audio, a link that opened is one the guest set up.
++        if self.calls.offered() && event.get(2) == Some(&0) {
++            return false;
++        }
+         let peer = match *event {
+             [CONNECTION_COMPLETE, 11, _, _, _, ref rest @ ..] if rest.get(6) != Some(&ACL_LINK) => {
+                 address_at(rest, 0)
+@@ -977,7 +1110,8 @@
+             };
+             steps.push(Step::Guest(end));
+         }
+-        for open in self.acl.handles() {
++        let call = self.calls.clear().map(|link| link.handle);
++        for open in call.into_iter().chain(self.acl.handles()) {
+             let [low, high] = open.to_le_bytes();
+             let end = vec![DISCONNECTION_COMPLETE, 4, 0, low, high, CONNECTION_TIMEOUT];
+             self.note(notes::event(&end));
+@@ -1079,9 +1213,21 @@
+         }
+         let sent = self.follow(event, now);
+         self.note(notes::event(event));
++        let voice = self.calls.event(event);
++        match voice {
++            calls::Change::Opened(_) => self.note(Some(notes::voice(true))),
++            calls::Change::Closed(_) => self.note(Some(notes::voice(false))),
++            calls::Change::Unwanted(open) => {
++                self.own.push_back(calls::Calls::disconnect(open));
++            }
++            calls::Change::None => {}
++        }
+         self.counters.passed += 1;
+         let mut steps = vec![Step::Guest(event.to_vec())];
+         steps.extend(chip_acl(sent));
++        if matches!(voice, calls::Change::Unwanted(_)) {
++            steps.extend(self.next(now));
++        }
+         steps
+     }
+ 
+@@ -1201,7 +1347,19 @@
+                 self.chip_address = Some(address);
+                 self.shadow_only(WRITE_BD_ADDR, &address, now);
+             }
+-            READ_BUFFER_SIZE if chip.status == 0 => self.acl.classic_buffers(chip.returns),
++            READ_BUFFER_SIZE if chip.status == 0 => {
++                self.acl.classic_buffers(chip.returns);
++                self.calls.buffers(chip.returns);
++            }
++            WRITE_VOICE_SETTING if chip.status == 0 => {
++                self.calls.wrote_setting(&pending.parameters);
++            }
++            policy::SETUP_VOICE | policy::ACCEPT_VOICE if chip.status == 0 => {
++                if pending.opcode == policy::ACCEPT_VOICE {
++                    self.forget_refused(&pending.parameters);
++                }
++                self.calls.took(pending.opcode, &pending.parameters);
++            }
+             LE_READ_BUFFER_SIZE if chip.status == 0 => self.acl.le_buffers(chip.returns),
+             INQUIRY if chip.status != 0 && shadow_succeeded => {
+                 self.shadow_only(INQUIRY_CANCEL, &[], now);
+@@ -1228,11 +1386,47 @@
+             Kind::Scan(_) => return self.scan_step(pending, chip, now),
+             // The guest never asked: whatever the controller answered (a
+             // peer that gave up already is refused too), nothing for it.
+-            Kind::Own => return self.next(now),
++            Kind::Own => {
++                // Refused itself, a refusal has no end to hide.
++                if self.calls.offered()
++                    && pending.opcode == policy::REJECT_VOICE
++                    && chip.status != 0
++                {
++                    self.forget_refused(&pending.parameters);
++                }
++                return self.next(now);
++            }
+         };
++        // A controller that answers a voice command with Command Complete, as
++        // some do one they do not know, refused it: that ends no more than
++        // the call.
++        let refused;
++        let chip = if chip.code == COMMAND_COMPLETE && policy::is_voice(pending.opcode) {
++            refused = Completion {
++                code: COMMAND_STATUS,
++                opcode: chip.opcode,
++                status: if chip.status == 0 {
++                    calls::UNSUPPORTED
++                } else {
++                    chip.status
++                },
++                returns: &[],
++            };
++            &refused
++        } else {
++            chip
++        };
+         let shadow = pending.shadow.first().and_then(|e| Completion::of(e));
+         match policy::answer(kind, shadow.as_ref(), chip) {
+-            Ok(returns) => {
++            Ok(mut returns) => {
++                if self.calls.shown() && chip.status == 0 {
++                    policy::show_voice(
++                        pending.opcode,
++                        &pending.parameters,
++                        chip.returns,
++                        &mut returns,
++                    );
++                }
+                 self.follow_answer(&pending, chip, now);
+                 self.note(notes::command(&pending.packet(), chip.status));
+                 self.counters.passed += 1;
+@@ -1307,7 +1501,9 @@
+         let mut steps = Vec::new();
+         if let Some(pending) = self.pending.as_ref().filter(|p| p.deadline <= now) {
+             let scan = matches!(pending.kind, Kind::Scan(_));
+-            if scan && self.scan_timeouts + 1 < SCAN_TIMEOUTS {
++            if self.for_a_call(pending) {
++                steps = self.voice_unanswered(now);
++            } else if scan && self.scan_timeouts + 1 < SCAN_TIMEOUTS {
+                 steps = self.scan_unanswered(now);
+             } else if !scan && !pending.slow {
+                 self.wait_longer();
+--- a/crates/stela-soc/src/usb/hci/sco/tests.rs	1969-12-31 18:00:00
++++ b/crates/stela-soc/src/usb/hci/sco/tests.rs	2026-12-26 03:57:50
+@@ -0,0 +1,148 @@
++use super::*;
++
++const CALL: Link = Link {
++    handle: 0x0102,
++    generation: 1,
++};
++
++fn open() -> Sco {
++    let mut sco = Sco::default();
++    sco.follow(Some(CALL));
++    sco
++}
++
++fn packet(handle: u16, data: &[u8]) -> Vec<u8> {
++    let mut packet = handle.to_le_bytes().to_vec();
++    packet.push(data.len() as u8);
++    packet.extend_from_slice(data);
++    packet
++}
++
++fn read(sco: &mut Sco) -> Vec<u8> {
++    let mut frame = [0; 17];
++    let n = sco.read(&mut frame, 17);
++    frame[..n].to_vec()
++}
++
++#[test]
++fn a_packet_is_three_frames_each_way() {
++    let mut sco = open();
++    let data: Vec<u8> = (0..48).collect();
++    sco.deliver(Some(&packet(0x0102, &data)));
++    let frames: Vec<_> = (0..3).map(|_| read(&mut sco)).collect();
++    assert_eq!(frames.concat(), packet(0x0102, &data));
++    assert!(frames.iter().all(|f| f.len() == 17));
++    assert!(read(&mut sco).is_empty());
++    for frame in packet(0x0102, &data).chunks(17) {
++        assert_eq!(sco.take(), None);
++        sco.write(frame);
++    }
++    assert_eq!(sco.take().unwrap()[..], data[..]);
++    assert_eq!(sco.take(), None);
++}
++
++/// Whatever length the controller or guest uses, the sound is whole, in
++/// order and in packets that keep up with it.
++#[test]
++fn other_packet_lengths_become_ones_that_keep_time() {
++    let sound: Vec<u8> = (0..240).collect();
++    let mut sco = open();
++    for data in sound.chunks(60) {
++        sco.deliver(Some(&packet(0x2102, data)));
++    }
++    let mut got = Vec::new();
++    for _ in 0..5 {
++        let whole = [read(&mut sco), read(&mut sco), read(&mut sco)].concat();
++        assert_eq!(whole[..3], [0x02, 0x01, 48]);
++        got.extend_from_slice(&whole[3..]);
++    }
++    assert_eq!(got, sound);
++    // Packets that share a frame.
++    let stream: Vec<u8> = sound.chunks(24).flat_map(|d| packet(0x0102, d)).collect();
++    stream.chunks(17).for_each(|frame| sco.write(frame));
++    let got: Vec<u8> = core::iter::from_fn(|| sco.take()).flatten().collect();
++    assert_eq!(got, sound);
++}
++
++#[test]
++fn the_queues_are_bounded_and_drop_the_oldest() {
++    let mut sco = open();
++    for n in 0..100 {
++        sco.deliver(Some(&packet(0x0102, &[n; 48])));
++        packet(0x0102, &[n; 48])
++            .chunks(17)
++            .for_each(|frame| sco.write(frame));
++    }
++    assert_eq!(sco.counters().dropped, 2 * (100 - PACKETS as u64));
++    assert_eq!(sco.to_guest.ready.len(), PACKETS);
++    assert_eq!(sco.take(), Some([100 - PACKETS as u8; 48]));
++    assert_eq!(read(&mut sco)[3], 100 - PACKETS as u8);
++}
++
++/// A frame lost on the way costs its packet, not the call.
++#[test]
++fn a_lost_frame_costs_its_packet_alone() {
++    for lost in 0..3 {
++        let mut sco = open();
++        for n in 1..=6 {
++            for (at, frame) in packet(0x0102, &[n; 48]).chunks(17).enumerate() {
++                let arrives = (n, at) != (2, lost);
++                if arrives {
++                    sco.write(frame);
++                }
++                sco.deliver(arrives.then_some(frame));
++            }
++        }
++        // The controller's side is told of the loss, and loses no more.
++        assert_eq!(sco.to_guest.ready.len(), 5, "{lost}");
++        let got: Vec<_> = core::iter::from_fn(|| sco.take()).collect();
++        assert!(got.contains(&[1; 48]), "{lost}");
++        for n in 4..=6 {
++            assert!(got.contains(&[n; 48]), "{lost}: {n}");
++        }
++        assert!(got.len() <= 6);
++    }
++}
++
++#[test]
++fn nothing_outlives_its_call_or_belongs_to_another() {
++    let mut sco = open();
++    // Another connection's, an odd length and none.
++    for bad in [
++        packet(0x0103, &[1; 48]),
++        packet(0x0102, &[1; 47]),
++        packet(0x0102, &[]),
++    ] {
++        sco.deliver(Some(&bad));
++    }
++    assert!(read(&mut sco).is_empty());
++    sco.write(&packet(0x0103, &[1; 14]));
++    assert_eq!(sco.take(), None);
++    assert_eq!(sco.counters().discarded, 4);
++    sco.deliver(Some(&packet(0x0102, &[1; 48])));
++    sco.deliver(Some(&packet(0x0102, &[1; 48])));
++    read(&mut sco);
++    packet(0x0102, &[1; 48])
++        .chunks(17)
++        .for_each(|frame| sco.write(frame));
++    // The same handle again, for the next call.
++    sco.follow(Some(Link {
++        generation: 2,
++        ..CALL
++    }));
++    assert!(read(&mut sco).is_empty());
++    assert_eq!(sco.take(), None);
++    sco.follow(None);
++    sco.deliver(Some(&packet(0x0102, &[1; 48])));
++    sco.write(&packet(0x0102, &[1; 14]));
++    assert!(read(&mut sco).is_empty());
++    assert_eq!(sco.take(), None);
++}
++
++#[test]
++fn no_sample_is_printed() {
++    let mut sco = open();
++    sco.deliver(Some(&packet(0x0102, &[0xab; 48])));
++    let text = alloc::format!("{sco:?}");
++    assert!(!text.contains("171") && !text.contains("ab"), "{text}");
++}
+--- a/crates/stela-soc/src/usb/hci/sco.rs	1969-12-31 18:00:00
++++ b/crates/stela-soc/src/usb/hci/sco.rs	2026-12-26 03:57:50
+@@ -0,0 +1,198 @@
++//! The synchronous endpoints' data: one call's samples between the guest's
++//! isochronous pipes and the host controller's packets (`bridge::calls`).
++//!
++//! Each direction is a stream of 16-bit samples at 8 kHz, 16 bytes a
++//! millisecond, held as whole packets of [`PACKET_DATA`] bytes, at most
++//! [`PACKETS`] of them. When the reader falls behind, the oldest are dropped:
++//! a call is better short of a few milliseconds than late. Nothing is held
++//! while no call is open, and a call's samples never outlive it; none is
++//! captured, traced or printed.
++//!
++//! On the guest's side a packet is its three-byte header (handle and status,
++//! length; Bluetooth Core v5.4 Vol 4 Part E 5.4.3) and data, cut into frames
++//! of the alternate setting's packet size, as on the controller's. With 48 data bytes that is three
++//! frames of 17 bytes, 3 ms of sound in 3 ms.
++use super::bridge::calls::Link;
++use alloc::{collections::VecDeque, vec::Vec};
++use core::fmt;
++
++/// Data bytes of each synchronous packet, both ways: 24 samples, 3 ms, as
++/// alternate setting 2 carries them (Vol 4 Part B 2.1.1).
++pub const PACKET_DATA: usize = 48;
++/// Handle (2) and data length (1).
++pub const HEADER: usize = 3;
++/// Whole packets each direction holds: 48 ms.
++pub const PACKETS: usize = 16;
++
++/// Counters for the owner's log: how much, never what.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct Counters {
++    /// Packets of [`PACKET_DATA`] bytes the guest and the controller got.
++    pub to_guest: u64,
++    pub to_chip: u64,
++    /// Those dropped because their reader was behind.
++    pub dropped: u64,
++    /// Frames that were no part of the open call's.
++    pub discarded: u64,
++}
++
++/// One direction's samples, taken from its USB frames and held as whole
++/// packets.
++#[derive(Clone, Default)]
++struct Samples {
++    /// The packet being put together, header included.
++    assembling: Vec<u8>,
++    /// Its samples' part of the next whole packet.
++    partial: Vec<u8>,
++    ready: VecDeque<[u8; PACKET_DATA]>,
++}
++
++impl Samples {
++    /// One frame. A header that does not name the call `handle` drops the
++    /// rest of its frame, so that a lost frame costs its packet and the next
++    /// packet, which starts a frame, is found again (Linux
++    /// `btusb_recv_isoc` finds it the same way).
++    fn frame(&mut self, handle: u16, mut frame: &[u8], counters: &mut Counters) {
++        while !frame.is_empty() {
++            let whole = match *self.assembling.as_slice() {
++                [_, _, length, ..] => HEADER + usize::from(length),
++                _ => HEADER,
++            };
++            let n = (whole - self.assembling.len()).min(frame.len());
++            self.assembling.extend_from_slice(&frame[..n]);
++            frame = &frame[n..];
++            let [low, high, length, ..] = *self.assembling.as_slice() else {
++                continue;
++            };
++            let named = u16::from_le_bytes([low, high]) & 0x0fff;
++            if named != handle || length == 0 || length % 2 != 0 {
++                self.assembling.clear();
++                counters.discarded += 1;
++                return;
++            }
++            if self.assembling.len() == HEADER + usize::from(length) {
++                let packet = core::mem::take(&mut self.assembling);
++                self.push(&packet[HEADER..], counters);
++            }
++        }
++    }
++
++    fn push(&mut self, mut data: &[u8], counters: &mut Counters) {
++        while !data.is_empty() {
++            let n = (PACKET_DATA - self.partial.len()).min(data.len());
++            self.partial.extend_from_slice(&data[..n]);
++            data = &data[n..];
++            if let Ok(whole) = self.partial.as_slice().try_into() {
++                if self.ready.len() == PACKETS {
++                    self.ready.pop_front();
++                    counters.dropped += 1;
++                }
++                self.ready.push_back(whole);
++                self.partial.clear();
++            }
++        }
++    }
++}
++
++/// Both directions of the open call.
++#[derive(Clone, Default)]
++pub struct Sco {
++    call: Option<Link>,
++    to_guest: Samples,
++    /// The packet on the guest's IN pipe, header included, and how much of
++    /// it went.
++    sending: Vec<u8>,
++    sent: usize,
++    to_chip: Samples,
++    counters: Counters,
++}
++
++/// No sample is ever printed.
++impl fmt::Debug for Sco {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("Sco")
++            .field("call", &self.call)
++            .field("counters", &self.counters)
++            .finish_non_exhaustive()
++    }
++}
++
++impl Sco {
++    /// The guest's open voice link is `call`: another one, or none, drops
++    /// everything the last one left.
++    pub fn follow(&mut self, call: Option<Link>) {
++        if self.call != call {
++            *self = Self {
++                call,
++                counters: self.counters,
++                ..Self::default()
++            };
++        }
++    }
++
++    /// The guest changed the alternate setting, or starts again: what its
++    /// pipes held is gone, the call stays.
++    pub fn restart(&mut self) {
++        *self = Self {
++            call: self.call,
++            counters: self.counters,
++            ..Self::default()
++        };
++    }
++
++    pub fn counters(&self) -> Counters {
++        self.counters
++    }
++
++    /// One frame for the guest, at most `maximum` bytes: 0 when there is
++    /// none. A packet always starts a frame, so the frame holds its header.
++    pub fn read(&mut self, data: &mut [u8], maximum: usize) -> usize {
++        if self.sent == self.sending.len() {
++            self.sending.clear();
++            self.sent = 0;
++            let Some(call) = self.call else { return 0 };
++            let Some(samples) = self.to_guest.ready.pop_front() else {
++                return 0;
++            };
++            self.sending.extend_from_slice(&call.handle.to_le_bytes());
++            self.sending.push(PACKET_DATA as u8);
++            self.sending.extend_from_slice(&samples);
++            self.counters.to_guest += 1;
++        }
++        let n = (self.sending.len() - self.sent)
++            .min(data.len())
++            .min(maximum);
++        data[..n].copy_from_slice(&self.sending[self.sent..self.sent + n]);
++        self.sent += n;
++        n
++    }
++
++    /// One frame of the guest's.
++    pub fn write(&mut self, frame: &[u8]) {
++        match self.call {
++            Some(call) => self.to_chip.frame(call.handle, frame, &mut self.counters),
++            None => self.counters.discarded += u64::from(!frame.is_empty()),
++        }
++    }
++
++    /// One frame of the controller's, `None` for one that was lost.
++    pub fn deliver(&mut self, frame: Option<&[u8]>) {
++        match (self.call, frame) {
++            (Some(call), Some(frame)) => {
++                self.to_guest.frame(call.handle, frame, &mut self.counters)
++            }
++            (Some(_), None) => self.to_guest.assembling.clear(),
++            (None, _) => self.counters.discarded += 1,
++        }
++    }
++
++    /// The next [`PACKET_DATA`] bytes of the call for the controller.
++    pub fn take(&mut self) -> Option<[u8; PACKET_DATA]> {
++        let samples = self.to_chip.ready.pop_front()?;
++        self.counters.to_chip += 1;
++        Some(samples)
++    }
++}
++
++#[cfg(test)]
++mod tests;
+--- a/crates/stela-soc/src/usb/hci.rs	2026-12-24 15:37:50
++++ b/crates/stela-soc/src/usb/hci.rs	2026-12-26 03:57:50
+@@ -55,9 +55,11 @@
+ //! isochronous IN and OUT endpoint of 0, 9, 17, 25, 33 and 49 bytes.
+ //! Host stacks require it: macOS's takes a controller only when interface 0
+ //! has the interrupt and bulk pipes and interface 1 has both isochronous
+-//! pipes in each of alternate settings 0-5. Isochronous data is not
+-//! transported: the endpoints answer no transaction, so a SCO link carries
+-//! no audio. The model never forms one.
++//! pipes in each of alternate settings 0-5. Unless the owner offers call
++//! audio ([`Hci::offer_calls`]), isochronous data is not transported: the
++//! endpoints answer no transaction, so a SCO link carries no audio. The model
++//! never forms one. Offered, they carry the open voice link's samples
++//! ([`sco`]) and nothing while there is none.
+ //!
+ //! HCI headers frame every packet, so an OUT transfer may span USB packets.
+ //! An IN packet that ends one on a full USB packet is followed by a
+@@ -88,6 +90,7 @@
+ pub mod bridge;
+ pub mod capture;
+ pub mod model;
++pub mod sco;
+ 
+ const EVENTS: u8 = 0x81;
+ const ACL_IN: u8 = 0x82;
+@@ -376,6 +379,8 @@
+     /// Traced commands of the bridge whose answers have not reached the
+     /// guest yet: opcode, parameter length, first parameter bytes.
+     awaiting: VecDeque<(u16, u8, [Option<u8>; TRACED_BYTES])>,
++    /// The open call's samples, while the bridge offers calls.
++    sco: sco::Sco,
+ }
+ 
+ /// The function: its pipes and queues.
+@@ -541,6 +546,7 @@
+                 capture: capture::Capture::default(),
+                 bridge: None,
+                 awaiting: VecDeque::new(),
++                sco: sco::Sco::default(),
+             },
+         }
+     }
+@@ -631,6 +637,49 @@
+         state.steps(steps);
+     }
+ 
++    /// The owner can carry call audio between the lent controller and the
++    /// guest (`--bluetooth-calls`): the guest is shown voice links. Without
++    /// a bridge, nothing.
++    pub fn offer_calls(&mut self) {
++        if let Some(bridge) = self.state.bridge.as_mut() {
++            bridge.offer_calls();
++        }
++    }
++
++    /// The voice link the guest has, whose samples the owner carries both
++    /// ways while it lasts.
++    pub fn call(&self) -> Option<bridge::calls::Link> {
++        self.state.bridge.as_ref()?.call()
++    }
++
++    /// The owner can no longer carry call audio: the open voice link ends
++    /// and later ones are refused; all else goes on.
++    pub fn calls_failed(&mut self) {
++        let state = &mut self.state;
++        let Some(bridge) = state.bridge.as_mut() else {
++            return;
++        };
++        let steps = bridge.calls_failed(state.now);
++        state.steps(steps);
++    }
++
++    /// One frame of the controller's synchronous IN endpoint, `None` for one
++    /// that was lost, for the guest: dropped unless it is the open voice
++    /// link's. It is never captured.
++    pub fn deliver_call(&mut self, frame: Option<&[u8]>) {
++        self.state.calls().deliver(frame);
++    }
++
++    /// The next [`sco::PACKET_DATA`] bytes the guest sent for the open voice
++    /// link.
++    pub fn take_call(&mut self) -> Option<[u8; sco::PACKET_DATA]> {
++        self.state.calls().take()
++    }
++
++    pub fn call_counters(&self) -> sco::Counters {
++        self.state.sco.counters()
++    }
++
+     /// The function's trace since it was last taken.
+     pub fn take_trace(&mut self) -> Vec<Traced> {
+         core::mem::take(&mut self.state.trace)
+@@ -714,6 +763,33 @@
+ }
+ 
+ impl State {
++    /// The synchronous data, of the voice link the guest has now.
++    fn calls(&mut self) -> &mut sco::Sco {
++        let call = self.bridge.as_ref().and_then(|bridge| bridge.call());
++        self.sco.follow(call);
++        &mut self.sco
++    }
++
++    /// One transaction of a synchronous endpoint. While calls are not
++    /// offered the endpoints answer none, as before.
++    fn synchronous(&mut self, token: Token, data: &mut [u8]) -> Reply {
++        let frame = usize::from(SCO_PACKETS[usize::from(self.sco_setting)]);
++        if frame == 0 || !self.bridge.as_ref().is_some_and(|b| b.calls_offered()) {
++            return Reply::Stall;
++        }
++        match token {
++            Token::In => match self.calls().read(data, frame) {
++                0 => Reply::Nak,
++                sent => Reply::Ack(sent),
++            },
++            _ if data.len() > frame => Reply::Stall,
++            _ => {
++                self.calls().write(data);
++                Reply::Ack(data.len())
++            }
++        }
++    }
++
+     fn trace(&mut self, entry: Traced) {
+         if self.trace.len() < TRACE_ENTRIES {
+             self.trace.push(entry);
+@@ -1016,6 +1092,7 @@
+         self.capture_ended(end);
+         self.halted = [false; 3];
+         self.sco_setting = 0;
++        self.sco.restart();
+         self.outbound.clear();
+         self.events.clear();
+         self.acl.clear();
+@@ -1052,6 +1129,7 @@
+                 if setup.index == SCO_INTERFACE && usize::from(setup.value) < SCO_PACKETS.len() =>
+             {
+                 self.sco_setting = setup.value as u8;
++                self.sco.restart();
+                 Ok(Outcome::Done)
+             }
+             (STANDARD, RECIPIENT_INTERFACE, GET_INTERFACE, true)
+@@ -1114,6 +1192,9 @@
+             // The controller sits on a high-speed port.
+             (ACL_IN, Token::In) if configured => state.read_acl(data),
+             (ACL_OUT, Token::Out) if configured => state.acl_out(data),
++            (SCO_IN, Token::In) | (SCO_OUT, Token::Out) if configured => {
++                state.synchronous(token, data)
++            }
+             _ => Reply::Stall,
+         })
+     }
