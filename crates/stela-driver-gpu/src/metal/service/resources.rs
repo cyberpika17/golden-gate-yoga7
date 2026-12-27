@@ -6,8 +6,8 @@ use super::{
         Handle, HeapBufferSizeRequest, HeapDescriptorRecord, HeapUsageRequest, HeapUsageResponse,
         NewBufferRequest, NewBufferTextureRequest, NewHeapBufferRequest, NewHeapTextureRequest,
         NewImportedBufferAtRequest, NewImportedBufferRequest, NewTextureViewRequest,
-        PixelFormatRequest, SamplerDescriptorRecord, SamplerResponse, SizeAndAlignRecord, Span,
-        SparseTileRequest, SparseTileResponse, Status, TextureBytesRequest,
+        PixelFormatRequest, Raw, SamplerDescriptorRecord, SamplerResponse, SizeAndAlignRecord,
+        Span, SparseTileRequest, SparseTileResponse, Status, TextureBytesRequest,
         TextureDescriptorRecord, TextureResponse,
     },
 };
@@ -104,7 +104,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
 
     pub(super) fn new_imported_buffer(&mut self, call: &mut Call) -> Result<(), Fault> {
         let request: NewImportedBufferRequest = call.request()?;
-        let options = options(request.options)?;
+        let options = imported_options(request.options)?;
         let memory = self.object::<MemoryId>(call.connection, request.memory)?;
         let buffer = self
             .device
@@ -116,7 +116,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
 
     pub(super) fn new_imported_buffer_at(&mut self, call: &mut Call) -> Result<(), Fault> {
         let request: NewImportedBufferAtRequest = call.request()?;
-        let options = options(request.options)?;
+        let options = imported_options(request.options)?;
         let memory = self.object::<MemoryId>(call.connection, request.memory)?;
         let buffer =
             self.device
@@ -581,6 +581,24 @@ fn texture_response<B: Backend, C: Compiler>(
 
 fn options(raw: u64) -> Result<ResourceOptions, Fault> {
     super::decode_bits(ResourceOptions::from_raw, raw, "resource options")
+}
+
+/// A bit `MTLResourceOptions` does not document. macOS 27.2 asked for a
+/// buffer of bytes within a page with exactly `0x100000`, and mediaanalysisd,
+/// whose Espresso makes such buffers, died 0.4 s after the refusal (seen on
+/// a Radeon 860M). What it asks of an Apple GPU is not known.
+const UNDOCUMENTED_IMPORT_BIT: u64 = 1 << 20;
+
+/// The options of a buffer over the CPU's memory. The pages are the
+/// caller's and coherent whatever [`UNDOCUMENTED_IMPORT_BIT`] says, so it
+/// changes nothing here, and the frontend's buffer still answers the options
+/// it was made with. Any other unknown bit refuses, as in [`options`].
+fn imported_options(raw: u64) -> Result<ResourceOptions, Fault> {
+    // The refusal names all the raw bits.
+    options(raw & !UNDOCUMENTED_IMPORT_BIT).map_err(|fault| Fault {
+        raw: Some(Raw::Bits(raw)),
+        ..fault
+    })
 }
 
 pub(super) fn pixel_format(raw: u64) -> Result<PixelFormat, Fault> {

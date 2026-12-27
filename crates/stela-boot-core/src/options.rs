@@ -622,11 +622,17 @@ pub const HOST_CURSOR: &str = "--host-cursor";
 pub const STORE_ESP: &str = "--store-esp";
 
 /// Admits ACPI `_CST` System I/O C2/C3 states (`--io-cstates`, off by
-/// default): on AMD platforms whose deeper idle states (CC6) are declared as
+/// default but on the laptops [`crate::idle_states::decide`] names): on AMD platforms whose deeper idle states (CC6) are declared as
 /// System I/O ports rather than MWAIT hints, opting in lets idle cores enter
 /// them. A hand-written opt-in setup never writes, so the options revision
 /// stays 13.
 pub const IO_CSTATES: &str = "--io-cstates";
+
+/// Leaves ACPI `_CST` System I/O C2/C3 states out (`--no-io-cstates`) where
+/// a laptop takes them by name ([`crate::idle_states::decide`]); it wins over
+/// [`IO_CSTATES`]. A hand-written option setup never writes, so the options
+/// revision stays 13.
+pub const NO_IO_CSTATES: &str = "--no-io-cstates";
 
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
@@ -1055,8 +1061,11 @@ pub struct System {
     /// ([`STORE_ESP`]); off by default.
     pub store_esp: bool,
     /// Admit ACPI `_CST` System I/O C2/C3 states ([`IO_CSTATES`]); off by
-    /// default until tested across more firmware.
+    /// default until tested across more firmware, but on the laptops
+    /// [`crate::idle_states::decide`] takes them on by name.
     pub io_cstates: bool,
+    /// Never admit them ([`NO_IO_CSTATES`]); it wins over `io_cstates`.
+    pub no_io_cstates: bool,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1279,6 +1288,7 @@ impl Default for System {
             host_cursor: None,
             store_esp: false,
             io_cstates: false,
+            no_io_cstates: false,
             laptop: None,
             hybrid_scanout: None,
             asus_mode: None,
@@ -2029,6 +2039,7 @@ impl fmt::Display for System {
         )?;
         line.flag(STORE_ESP, self.store_esp)?;
         line.flag(IO_CSTATES, self.io_cstates)?;
+        line.flag(NO_IO_CSTATES, self.no_io_cstates)?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,

@@ -288,8 +288,9 @@ pub struct Cpu {
     /// CPUID.80000007H:EDX[8]: the TSC, which this boot keeps time with,
     /// runs in every C-state.
     pub nonstop_tsc: bool,
-    /// Opt-in (`--io-cstates`): admit System I/O C2/C3 states; off by default
-    /// so non-opted-in boots keep refusing `Entry::SystemIo`.
+    /// Admit System I/O C2/C3 states: `--io-cstates`, or a laptop that takes
+    /// them by name (`stela_boot_core::idle_states`). Any other boot keeps
+    /// refusing `Entry::SystemIo`.
     pub allow_io: bool,
 }
 
@@ -497,10 +498,18 @@ impl IdleHistory {
             threshold = max - 1;
         }
     }
+
+    /// The longest wait that five of the last [`IDLE_INTERVALS`] reached
+    /// (their lower median): what an irregular history still promises. A
+    /// history that is not full counts its missing intervals as 0, as Linux's
+    /// starts out.
+    fn reached_us(&self) -> u64 {
+        let mut sorted = self.intervals;
+        sorted.sort_unstable();
+        u64::from(sorted[(IDLE_INTERVALS - 1) / 2])
+    }
 }
 
-/// The deepest of `states` whose target residency fits `budget_us`
-/// microseconds (any when None), or the first.
 /// Whether every wait in `states` ([`select`]'s choices) is an MWAIT, so a
 /// store to the line it monitors ends it as an interrupt would: none is a
 /// HLT, and there is a state to choose.
@@ -511,12 +520,85 @@ pub fn waits_with_mwait(states: &[Admitted]) -> bool {
             .all(|state| matches!(state.enter, Enter::Mwait(_)))
 }
 
+/// The deepest of `states` whose target residency fits `budget_us`
+/// microseconds (any when None), or the first.
 pub fn select(states: &[Admitted], budget_us: Option<u64>) -> Option<&Admitted> {
     states
         .iter()
         .rev()
         .find(|state| budget_us.is_none_or(|budget| state.residency_us <= budget))
         .or(states.first())
+}
+
+/// The state of `states` for a wait that `timer_us` ends at the latest (None
+/// when no timer is due), on a CPU with this `history`: the one [`select`]
+/// takes for the sooner of the timer and the typical interval.
+///
+/// Where the intervals have no typical value, the timer alone would send
+/// nearly every wait of a CPU that others wake into its deepest state, however
+/// short its waits are. A System I/O state is therefore taken then only for a
+/// wait as long as most recent ones were ([`IdleHistory::reached_us`]): a
+/// doorbell does not end it, and its exit is long (350 us for C3 on the Yoga 7
+/// 83JR), so each wrong guess delays a wake by that much. Linux's menu governor
+/// scales the timer by what earlier waits made of it to the same end. MWAIT
+/// states are chosen as they were before System I/O ones were entered.
+pub fn choose<'a>(
+    states: &'a [Admitted],
+    timer_us: Option<u64>,
+    history: &IdleHistory,
+) -> Option<&'a Admitted> {
+    let sooner = |us: u64| Some(timer_us.map_or(us, |timer| timer.min(us)));
+    if let Some(typical) = history.typical_us() {
+        return select(states, sooner(typical));
+    }
+    let state = select(states, timer_us)?;
+    match state.enter {
+        Enter::IoPort(_) => select(states, sooner(history.reached_us())),
+        Enter::Halt | Enter::Mwait(_) => Some(state),
+    }
+}
+
+/// How long the CPU idled of the `measured_us` a wait in `state` took, which
+/// [`IdleHistory::record`] keeps. A System I/O state's exit is taken out, or
+/// half the wait where that is less, as Linux's `menu_update` does: with a 350
+/// us exit left in, a wake after 400 us would look long enough for the state it
+/// was too short for, and keep choosing it. An MWAIT state's or a HLT's is left
+/// in, as it always was.
+pub fn idled_us(state: &Admitted, measured_us: u64) -> u64 {
+    match state.enter {
+        Enter::IoPort(_) => measured_us
+            .saturating_sub(state.latency_us)
+            .max(measured_us / 2),
+        Enter::Halt | Enter::Mwait(_) => measured_us,
+    }
+}
+
+/// Whether a CPU with `states` halts at once rather than polling for its
+/// wake first: its first state, which [`select`] takes for a short wait, is
+/// an MWAIT another core ends with a store, and each deeper one is an MWAIT
+/// or a System I/O read an interrupt ends. The latter are taken only for a
+/// wait long enough to pay for their exit, which a poll before each wait
+/// would spend the saving of.
+pub fn needs_no_poll(states: &[Admitted]) -> bool {
+    matches!(
+        states.first(),
+        Some(Admitted {
+            enter: Enter::Mwait(_),
+            ..
+        })
+    ) && states
+        .iter()
+        .all(|state| !matches!(state.enter, Enter::Halt))
+}
+
+/// The port of the deepest of `states` when it is a System I/O state: how a
+/// processor that runs nothing for the whole boot waits, as Linux's
+/// `acpi_idle_play_dead` has an offline CPU enter its deepest state.
+pub fn deepest_io_port(states: &[Admitted]) -> Option<u16> {
+    match states.last()?.enter {
+        Enter::IoPort(port) => Some(port),
+        Enter::Halt | Enter::Mwait(_) => None,
+    }
 }
 
 impl<'a> Handle<'a> {

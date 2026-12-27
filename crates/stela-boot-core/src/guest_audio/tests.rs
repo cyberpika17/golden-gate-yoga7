@@ -360,3 +360,272 @@ fn a_guest_that_stops_collecting_is_not_listening() {
     }
     assert!(listening.observe(true, 901, 20 * HZ, HZ));
 }
+
+/// A turn 100 ms late: the sound that waited is what the output played
+/// meanwhile, so all of it goes in, with no silence in front.
+#[test]
+fn a_late_turn_neither_drops_sound_nor_adds_silence() {
+    let (mut router, seen) = routed(STEREO16);
+    router.play(&frames(120 * MS));
+    seen.borrow_mut().queued -= 100 * MS;
+    seen.borrow_mut().bytes.clear();
+    let waited = frames(100 * MS);
+    router.play(&waited);
+    let mut expected = Vec::new();
+    Encoder::new(STEREO16)
+        .unwrap()
+        .encode(&waited, &mut expected);
+    assert!(seen.borrow().bytes == expected, "the sound and no more");
+    assert_eq!(seen.borrow().queued, 120 * MS);
+    assert_eq!(
+        router.counters(),
+        Counters {
+            played: 220 * MS as u64,
+            ..Counters::default()
+        }
+    );
+}
+
+/// An output that ran dry with enough sound waiting is a gap, counted, but
+/// not made longer with silence.
+#[test]
+fn a_dry_output_with_sound_waiting_gets_only_that() {
+    let (mut router, seen) = routed(STEREO16);
+    router.play(&frames(48));
+    seen.borrow_mut().queued = 0;
+    router.play(&frames(100 * MS));
+    assert_eq!(seen.borrow().queued, 100 * MS);
+    let counters = router.counters();
+    assert_eq!(
+        (counters.underruns, counters.silence, counters.dropped),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn a_stream_starts_on_silence_once() {
+    let (mut router, seen) = routed(STEREO16);
+    router.prime();
+    assert_eq!(seen.borrow().queued, REFILL_FRAMES);
+    router.play(&frames(48));
+    seen.borrow_mut().queued -= 90 * MS;
+    router.prime();
+    assert_eq!(seen.borrow().queued, 10 * MS + 48);
+    // Started again on what the output still holds.
+    router.idle();
+    router.prime();
+    assert_eq!(seen.borrow().queued, REFILL_FRAMES);
+    assert_eq!(
+        router.counters(),
+        Counters {
+            played: 48,
+            ..Counters::default()
+        }
+    );
+    // An output that fails there stops the route as it does elsewhere.
+    router.idle();
+    seen.borrow_mut().fail_write = Some(String::from("gone"));
+    router.prime();
+    assert!(!router.playing());
+    router.prime();
+}
+
+#[test]
+fn what_an_output_held_plays_on_while_nobody_looks() {
+    const HZ: u64 = 24_000_000;
+    let held = Held::new(100 * MS, 5 * HZ);
+    let after = |ms: u64| held.left(5 * HZ + ms * (HZ / 1000), HZ);
+    assert_eq!(after(0), 100 * MS);
+    assert_eq!(after(30), 70 * MS);
+    assert_eq!(after(100), 0);
+    assert_eq!(after(100_000), 0);
+    // Another processor's counter a little behind.
+    assert_eq!(held.left(5 * HZ - 7, HZ), 100 * MS);
+}
+
+/// An output that plays 48 frames each millisecond. While the drivers are
+/// busy it keeps what is written and answers as [`Held`] does.
+#[derive(Default)]
+struct Device {
+    now: u64,
+    ring: usize,
+    held: Held,
+    pending: usize,
+    busy: bool,
+}
+
+struct Live(Rc<RefCell<Device>>);
+
+impl Device {
+    fn exchange(&mut self) {
+        if !self.busy {
+            self.ring += core::mem::take(&mut self.pending);
+            self.held = Held::new(self.ring, self.now);
+        }
+    }
+}
+
+impl HostOutput for Live {
+    fn format(&self) -> PcmFormat {
+        STEREO16
+    }
+    fn queued(&mut self) -> Result<usize, String> {
+        let mut device = self.0.borrow_mut();
+        device.exchange();
+        Ok(device.held.left(device.now, 1000) + device.pending)
+    }
+    fn write(&mut self, pcm: &[u8]) -> Result<(), String> {
+        let mut device = self.0.borrow_mut();
+        device.pending += pcm.len() / 4;
+        device.exchange();
+        Ok(())
+    }
+    fn describe(&self) -> String {
+        String::from("live")
+    }
+}
+
+/// `seconds` of a guest whose clock runs `parts` in a thousand fast, with
+/// the milliseconds to the next turn, and whether it finds the drivers
+/// busy, from `turn`. The counters, what was received and the least and
+/// most the ring held after the first two seconds.
+fn stream(
+    seconds: u64,
+    parts: i64,
+    mut turn: impl FnMut() -> (u64, bool),
+) -> (Counters, u64, (usize, usize)) {
+    let device = Rc::new(RefCell::new(Device::default()));
+    let mut router = Router::new(Ok(Box::new(Live(device.clone()))));
+    let (mut sent, mut taken, mut next) = (0u64, 0u64, 0);
+    let (mut least, mut most) = (usize::MAX, 0);
+    for now in 0..seconds * 1000 {
+        {
+            let mut device = device.borrow_mut();
+            device.now = now;
+            device.ring = device.ring.saturating_sub(MS);
+            if now > 2000 {
+                least = least.min(device.ring);
+                most = most.max(device.ring);
+            }
+        }
+        sent = now * MS as u64 * (1000 + parts) as u64 / 1000;
+        if now == next {
+            let (gap, busy) = turn();
+            next += gap;
+            device.borrow_mut().busy = busy;
+            router.prime();
+            router.play(&frames((sent - taken) as usize));
+            router.service();
+            taken = sent;
+        }
+    }
+    let _ = sent;
+    // What waits for the rate ends with the stream.
+    router.idle();
+    let counters = router.counters();
+    assert_eq!(
+        taken + counters.stretched,
+        counters.played + counters.dropped + counters.trimmed
+    );
+    (counters, taken, (least, most))
+}
+
+/// The laptop's guest while its count repaid lost time: 0.6 % fast for
+/// minutes. All of the sound plays, that much faster, and the delay stays.
+#[test]
+fn a_guest_clock_that_runs_off_loses_no_sound() {
+    for parts in [6, 10, -6, -10] {
+        let (counters, taken, (least, most)) = stream(120, parts, || (5, false));
+        assert_eq!(
+            (counters.dropped, counters.underruns, counters.silence),
+            (0, 0, 0)
+        );
+        let moved = (taken as i64 * parts / 1000).unsigned_abs();
+        let (way, other) = if parts > 0 {
+            (counters.trimmed, counters.stretched)
+        } else {
+            (counters.stretched, counters.trimmed)
+        };
+        assert!(way > moved * 9 / 10 && way < moved * 11 / 10, "{way}");
+        assert!(other < 8, "{other}");
+        assert!(least > 60 * MS && most < 135 * MS, "{least} {most}");
+    }
+    let (counters, taken, _) = stream(60, 0, || (5, false));
+    assert_eq!(counters.played, taken);
+    assert_eq!((counters.trimmed, counters.stretched), (0, 0));
+}
+
+/// Turns 5 to 90 ms apart, one in four finding the drivers busy, on a
+/// guest 0.6 % fast: no gap and nothing dropped.
+#[test]
+fn late_turns_and_busy_drivers_lose_no_sound() {
+    let mut random = 0x2545_f491u32;
+    let mut next = move || {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random
+    };
+    let mut was_busy = false;
+    let (counters, _, _) = stream(300, 6, || {
+        // A busy turn's sound waits for the next, which is not late too.
+        let busy = !was_busy && next().is_multiple_of(4);
+        was_busy = busy;
+        let gap = if busy || !next().is_multiple_of(8) {
+            5
+        } else {
+            5 + u64::from(next() % 86)
+        };
+        (gap, busy)
+    });
+    assert_eq!(
+        (counters.dropped, counters.underruns, counters.silence),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn the_host_line_says_how_near_it_came_to_running_dry() {
+    let (mut router, seen) = routed(STEREO16);
+    assert_eq!(router.report_host(5), None);
+    router.prime();
+    router.play(&frames(48));
+    seen.borrow_mut().queued = 7 * MS;
+    router.play(&frames(50 * MS));
+    router.play(&frames(48));
+    assert_eq!(
+        router.report_host(94).as_deref(),
+        Some(
+            "AUDIO host queue_ms=57 least_ms=7 longest_gap_ms=94 silence=0 trimmed=0 \
+             stretched=0 codec=10ec0256 pin=0x14\n"
+        )
+    );
+    assert_eq!(router.report_host(5), None, "nothing since");
+    assert_eq!(Router::new(Err(no_output(0))).report_host(5), None);
+}
+
+#[test]
+fn volume_lines_say_changes_once_a_second_and_keep_the_last() {
+    let mut level = Level::default();
+    assert_eq!(
+        level.observe(0, false, 5).as_deref(),
+        Some("AUDIO guest volume 0.0 dB muted=false\n")
+    );
+    assert_eq!(level.observe(0, false, 5000), None);
+    assert_eq!(
+        level.observe(-128, false, 5001).as_deref(),
+        Some("AUDIO guest volume -0.5 dB muted=false\n")
+    );
+    // A burst waits for its second, and then only its end is said.
+    assert_eq!(level.observe(-256, false, 5002), None);
+    assert_eq!(level.observe(-3200, false, 6000), None);
+    assert_eq!(
+        level.observe(-3200, false, 6001).as_deref(),
+        Some("AUDIO guest volume -12.5 dB muted=false\n")
+    );
+    // Mute alone is a change.
+    assert_eq!(
+        level.observe(-3200, true, 9000).as_deref(),
+        Some("AUDIO guest volume -12.5 dB muted=true\n")
+    );
+}

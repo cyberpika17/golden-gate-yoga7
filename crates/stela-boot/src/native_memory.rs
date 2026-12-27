@@ -213,6 +213,10 @@ pub unsafe fn initialize(cpu: usize, physical: u64, bytes: usize, table_offset: 
 /// with memory of its own (`Handoff::gpu_share`).
 static GPU_SHARE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The memory an integrated GPU with a share has of its own beside it
+/// (`Handoff::gpu_own`).
+static GPU_OWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// The most bytes of pages Linux may hold at once (`Handoff::gpu_pages`).
 static GPU_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -223,14 +227,15 @@ static GPU_PAGES_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 static HEAP_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Records the integrated GPU's bound on Linux's pages in the heap the
-/// loader planned (its share and the heap's slack), the bound on Linux's
-/// pages and whether the plan holds Linux to it, and the heap region's
+/// loader planned (its share and the heap's slack), the memory it has of its
+/// own beside that (`own`), the bound on Linux's pages and whether the plan holds Linux to it, and the heap region's
 /// bytes; with a bound, Linux's pages leave the heap its spike room
 /// (`NativeMemory::keep_room`). The Metal device of an integrated GPU budgets its
 /// allocations by what Linux holds of that bound ([`share_state`]); a
 /// discrete GPU's never is (`share::budget`).
-pub(crate) fn set_gpu_share(share: u64, pages: u64, held: bool, heap: u64) {
+pub(crate) fn set_gpu_share(share: u64, own: u64, pages: u64, held: bool, heap: u64) {
     GPU_SHARE.store(share, core::sync::atomic::Ordering::Relaxed);
+    GPU_OWN.store(own, core::sync::atomic::Ordering::Relaxed);
     // An integrated GPU's bound and the heap are one pool: its pages take a
     // new arena only while the heap keeps the spike room beside them.
     SOURCE.keep_room(match share {
@@ -289,6 +294,17 @@ pub(crate) fn gpu_share() -> u64 {
     GPU_SHARE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// The bytes the integrated GPU has of its own beside its share: its
+/// carve-out past what the share was measured beside
+/// (`host_memory::GpuPlan::own`), zero without a share.
+#[cfg(feature = "nvk")]
+pub(crate) fn gpu_own() -> u64 {
+    match gpu_share() {
+        0 => 0,
+        _ => GPU_OWN.load(core::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// What Linux holds now of the memory an integrated GPU that draws works
 /// in, and that memory's size: the page catalog's limit, the share. A plan
 /// without one gave the Metal device to a discrete GPU, which did not
@@ -325,7 +341,11 @@ fn share_state() -> Option<stela_drivers::gpu::metal::device::share::ShareState>
             limit.min(held.saturating_add(idle).saturating_add(room))
         }
     };
-    let state = stela_drivers::gpu::metal::device::share::ShareState { held, limit };
+    let state = stela_drivers::gpu::metal::device::share::ShareState {
+        held,
+        limit,
+        own: gpu_own(),
+    };
     if GPU_SHARE.load(Ordering::Relaxed) == 0 && !SAID.swap(true, Ordering::Relaxed) {
         crate::output::arguments(format_args!(
             "GPU MEMORY an integrated GPU draws without a share of its own, as the plan gave the \

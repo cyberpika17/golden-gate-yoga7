@@ -139,6 +139,10 @@ pub struct Handoff {
     /// (`host_memory::Sizes::gpu`), zero for a GPU with memory of its own:
     /// Linux holds at most this many bytes of pages at once.
     pub(crate) gpu_share: u64,
+    /// The memory an integrated GPU that draws has of its own beside the
+    /// share (`host_memory::GpuPlan::own`), which the plan took off its
+    /// bound and its Metal device budgets with.
+    pub(crate) gpu_own: u64,
     /// The most bytes of pages Linux may hold at once
     /// (`host_memory::page_bound`): `gpu_share` where it is set, else what
     /// the heap holds past its own needs. The page catalog's limit, and

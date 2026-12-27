@@ -18,7 +18,7 @@ use super::{
         object::{Buffer, BufferInfo, Memory, MemoryRequest, Semaphore},
     },
 };
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::{ptr::NonNull, sync::atomic::AtomicU32};
 
 /// A word the GPU writes after each submission's work, which the host reads
@@ -436,6 +436,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     pub fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    /// Names the device `name` to macOS (`MTLDevice.name`) in place of what
+    /// its Vulkan driver calls it.
+    pub(super) fn set_name(&mut self, name: String) {
+        self.capabilities.name = name;
     }
 
     pub fn backend(&mut self) -> &mut B {

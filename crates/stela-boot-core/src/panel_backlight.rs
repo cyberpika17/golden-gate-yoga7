@@ -162,6 +162,17 @@ pub const NOTIFY_DEC: u32 = 0x87;
 pub const NOTIFY_ZERO: u32 = 0x88;
 pub const NOTIFY_OFF: u32 = 0x89;
 
+/// The HID Consumer page usage a brightness key's notification is for the
+/// guest, Display Brightness Increment (6Fh) or Decrement (70h); `None` for
+/// any other notification, which no key of a Mac's keyboard sends.
+pub fn consumer_usage(event: u32) -> Option<u16> {
+    match event {
+        NOTIFY_INC => Some(0x6f),
+        NOTIFY_DEC => Some(0x70),
+        _ => None,
+    }
+}
+
 /// 16 perceptual stops in per-mille of `max_brightness` (1.5% ..= 100%).
 /// Fine steps at the bottom keep OLED panels controllable indoors without
 /// blanking the panel on `NOTIFY_DEC`, while still reaching 100% in 15 taps.
@@ -559,6 +570,15 @@ mod tests {
             level = step(level, 96_000, NOTIFY_DEC).unwrap();
         }
         assert_eq!(level, 1_440);
+    }
+
+    #[test]
+    fn only_up_and_down_are_guest_keys() {
+        assert_eq!(consumer_usage(NOTIFY_INC), Some(0x6f));
+        assert_eq!(consumer_usage(NOTIFY_DEC), Some(0x70));
+        for event in [0, NOTIFY_CYCLE, NOTIFY_ZERO, NOTIFY_OFF, 0xd0] {
+            assert_eq!(consumer_usage(event), None);
+        }
     }
 
     /// dev64's Dell (0.6.5 test 5): brightness keys did nothing and the log

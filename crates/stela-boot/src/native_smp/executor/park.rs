@@ -1,10 +1,11 @@
 //! The processors that run no PE, started once into an idle loop of their
 //! own (`stela_boot_core::parking`): CR4.MCE from the startup trampoline,
 //! the engine's descriptors, whose #MC and NMI gates stop the boot with the
-//! fatal report, interrupts masked, and the deepest MWAIT its CPUID offers
-//! or HLT. A parked processor does no host service, joins no shootdown and
-//! takes no interrupt: nothing but NMI, SMI, INIT or a machine check ends
-//! its wait.
+//! fatal report, interrupts masked, and the deepest MWAIT its CPUID offers,
+//! else the deepest System I/O state its firmware declares where the boot
+//! admits those (`native_idle::parking_port`), else HLT. A parked processor
+//! does no host service, joins no shootdown and takes no interrupt: nothing
+//! but NMI, SMI, INIT or a machine check ends its wait.
 //!
 //! The parking fails safe. A processor that does not reach its loop within a
 //! second, or faults on the way, may still read the startup page, so no
@@ -41,7 +42,9 @@ use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
-use stela_boot_core::parking::{Census, Early, Holder, Idle, IdleCpuid, Left, Page, UNPUBLISHED};
+use stela_boot_core::parking::{
+    self, Census, Early, Holder, Idle, IdleCpuid, Left, Page, SpinGuard, UNPUBLISHED,
+};
 use stela_engine::machine::mmu::placement::Placement;
 
 /// A parked processor's stack: its descriptor installation runs on it, then
@@ -58,13 +61,16 @@ struct Parking {
     tables: UnsafeCell<Option<&'static mut interrupts::Tables>>,
     /// The boot processor runs x2APIC, which this one then takes too.
     x2apic: bool,
+    /// The System I/O port it waits at in place of HLT.
+    port: Option<u16>,
+    tsc_hz: u64,
     status: AtomicU8,
     /// Its wait (`Idle::encode`).
     idle: AtomicU32,
 }
 
-// SAFETY: the boot processor fills `tables` and `x2apic` before the SIPI;
-// only the parked processor takes `tables`, once. The rest are atomics.
+// SAFETY: the boot processor fills all of it before the SIPI; only the parked
+// processor takes `tables`, once. What changes after is atomic.
 unsafe impl Sync for Parking {}
 
 /// A parked processor's heap allocations, never dropped in place: freeing
@@ -73,6 +79,19 @@ struct Resources {
     stack: *mut [u8],
     tables: *mut core::mem::ManuallyDrop<interrupts::Tables>,
     parking: *mut Parking,
+}
+
+/// The parked processors that wait at a System I/O port, less those that fell
+/// back to HLT, and all that took one.
+static AT_PORT: AtomicU32 = AtomicU32::new(0);
+static TOOK_PORT: AtomicU32 = AtomicU32::new(0);
+
+/// [`AT_PORT`] and [`TOOK_PORT`], for the heartbeat.
+pub(super) fn io() -> (u32, u32) {
+    (
+        AT_PORT.load(Ordering::Relaxed),
+        TOOK_PORT.load(Ordering::Relaxed),
+    )
 }
 
 /// The line MONITOR arms. Nothing writes it.
@@ -128,7 +147,12 @@ unsafe extern "sysv64" fn enter(argument: u64) -> ! {
         // handle.
         unsafe { apic::prefer_x2apic() };
     }
-    let idle = stela_boot_core::parking::idle(cpuid());
+    let mut idle = parking::idle_by(cpuid(), parking.port);
+    if let Idle::IoPort { .. } = idle {
+        AT_PORT.fetch_add(1, Ordering::Relaxed);
+        TOOK_PORT.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut guard = SpinGuard::new(parking.tsc_hz);
     parking.idle.store(idle.encode(), Ordering::Relaxed);
     parking.status.store(PARKED, Ordering::Release);
     loop {
@@ -144,6 +168,23 @@ unsafe extern "sysv64" fn enter(argument: u64) -> ! {
                     asm!("mwait", in("eax") hint, in("ecx") 0, options(nostack));
                 }
             }
+            Idle::IoPort { port } => {
+                let began = apic::rdtsc();
+                // SAFETY: a port this processor's `_CST` declares, whose read
+                // enters its idle state, as Linux's `acpi_idle_play_dead`
+                // enters it for an offline CPU, and changes nothing else. NMI,
+                // SMI, INIT and a machine check end it as they end HLT; a
+                // masked interrupt held pending would too, which the guard
+                // bounds.
+                unsafe {
+                    asm!("in al, dx", out("al") _, in("dx") port,
+                        options(nomem, nostack, preserves_flags));
+                }
+                if guard.returned(apic::rdtsc().wrapping_sub(began)) {
+                    AT_PORT.fetch_sub(1, Ordering::Relaxed);
+                    idle = Idle::Halt;
+                }
+            }
             Idle::Halt => {
                 // SAFETY: with interrupts masked HLT returns only for NMI,
                 // SMI, INIT or a machine check, whose gates are installed.
@@ -155,7 +196,10 @@ unsafe extern "sysv64" fn enter(argument: u64) -> ! {
 
 /// Start every enabled processor that runs no PE into [`enter`], one at a
 /// time from the startup page, and log the census
-/// (`stela_boot_core::parking::Census`). Nothing is started after a PE's
+/// (`stela_boot_core::parking::Census`). One that halts since before the
+/// firmware's AML, when no `_CST` was read, is started once more where it has
+/// a System I/O state to wait in ([`parking::deepens`]): a core idles only as
+/// deep as the shallower of its two processors. Nothing is started after a PE's
 /// processor failed (`startup_failed`), on a boot without a startup page,
 /// or after a processor that did not park.
 ///
@@ -189,12 +233,21 @@ pub(super) unsafe fn park(
     let mut flush = true;
     if census.left.is_none() {
         for index in unused {
-            // Parked before the firmware's AML, and not started since.
-            if let Some(idle) = early.get(index).and_then(|&word| Idle::decode(word)) {
+            let processor = processors[index];
+            let port = crate::native_idle::parking_port(processor.apic_id);
+            // Parked before the firmware's AML, and not started since: it
+            // stays there unless it halts and has a port to wait at.
+            let parked = early.get(index).and_then(|&word| Idle::decode(word));
+            if let Some(idle) = parked
+                && (census.left.is_some() || !parking::deepens(idle, port))
+            {
                 census.parked(idle);
                 continue;
             }
-            let processor = processors[index];
+            // One before it did not park, and may still read the page.
+            if census.left.is_some() {
+                continue;
+            }
             let Some(destination) = u32::try_from(processor.apic_id)
                 .ok()
                 .filter(|&id| sender.validate_init(id, handoff.tsc_hz).is_ok())
@@ -213,16 +266,21 @@ pub(super) unsafe fn park(
                     pat,
                     index,
                     destination,
+                    port,
                     core::mem::take(&mut flush),
                 )
             } {
                 // It stays parked on them for the boot.
-                Some((idle, _)) => census.parked(idle),
+                Some((idle, _)) => {
+                    census.parked(idle);
+                    // SAFETY: it took INIT and SIPI since it parked early,
+                    // when it did, and reported from its new stack.
+                    unsafe { reclaim(index) };
+                }
                 None => {
                     census.left = Some(Left::ParkFailed {
                         apic: processor.apic_id,
                     });
-                    break;
                 }
             }
         }
@@ -261,7 +319,7 @@ pub(super) unsafe fn release_page(sender: &Apic, tsc_hz: u64) -> Page {
         apic: word as u32,
         firmware_cpu: (word >> 32) as u32,
     });
-    let page = stela_boot_core::parking::release(holder, |apic| {
+    let page = parking::release(holder, |apic| {
         // SAFETY: a destination validated before its parking; the caller's.
         unsafe { sender.init_only(apic, tsc_hz) }.is_ok()
     });
@@ -381,6 +439,8 @@ pub(super) unsafe fn park_before_firmware(
                     pat,
                     index,
                     destination,
+                    // No `_CST` is read before the firmware's AML runs.
+                    None,
                     core::mem::take(&mut flush),
                 )
             } {
@@ -408,7 +468,7 @@ pub(super) unsafe fn park_before_firmware(
             }
         }
     }
-    OTHERS_PARKED.store((census.mwait + census.halted) as u32, Ordering::Relaxed);
+    OTHERS_PARKED.store(census.idling() as u32, Ordering::Relaxed);
     OTHERS_WAITING.store(
         (census.waiting() + census.unreachable) as u32,
         Ordering::Relaxed,
@@ -420,7 +480,7 @@ pub(super) unsafe fn park_before_firmware(
     crate::output::arguments(format_args!(
         "NATIVE PARKED BEFORE FIRMWARE {} of {} other processors, so each answers the \
          firmware's SMIs while its AML runs: mwait={} hlt={} wait_for_sipi={}{}\n",
-        census.mwait + census.halted,
+        census.idling(),
         census.unused,
         census.mwait,
         census.halted,
@@ -440,6 +500,7 @@ pub(super) unsafe fn park_before_firmware(
 /// a second at most for its wait; `None` when it did not park, which leaves
 /// what it may run on leaked. `flush` stores the log before the startup,
 /// once for a pass: a reset during the first startup leaves its line last.
+/// It waits at System I/O `port` in place of HLT, when it has one.
 ///
 /// # Safety
 /// As [`park`], and no processor reads the startup page.
@@ -452,6 +513,7 @@ unsafe fn park_one(
     pat: u64,
     index: usize,
     destination: u32,
+    port: Option<u16>,
     flush: bool,
 ) -> Option<(Idle, Resources)> {
     let processor = capture.processors[index];
@@ -471,6 +533,8 @@ unsafe fn park_one(
         // SAFETY: a fresh box, which only the parked processor reaches.
         tables: UnsafeCell::new(Some(unsafe { &mut **tables })),
         x2apic: handoff.apic_base & apic::X2APIC_MODE != 0,
+        port,
+        tsc_hz: handoff.tsc_hz,
         status: AtomicU8::new(STARTING),
         idle: AtomicU32::new(UNPUBLISHED),
     }));

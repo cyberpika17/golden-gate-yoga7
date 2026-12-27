@@ -111,7 +111,7 @@ fn the_window_follows_the_hosts_memory_not_its_pes() {
             let shared = shared_heap(free, runners, sizes.code.window, HeapRule::ENGINE);
             assert_eq!(
                 sizes.heap,
-                shared.max(heap_target(shared, sizes.code.window))
+                shared.max(heap_target(shared, sizes.code.window, HeapRule::ENGINE))
             );
             assert!(sizes.guest >= GUEST_ROOM, "{installed} GiB, {runners} PEs");
         }
@@ -132,7 +132,7 @@ fn a_window_past_its_runners_share_leaves_the_guest_its_room() {
     let roomy = |free: u64, runners: usize, sizes: &Sizes| {
         let shared = shared_heap(free, runners, sizes.code.window, HeapRule::ENGINE);
         sizes.guest >= GUEST_ROOM
-            && sizes.heap == shared.max(heap_target(shared, sizes.code.window))
+            && sizes.heap == shared.max(heap_target(shared, sizes.code.window, HeapRule::ENGINE))
     };
     for runners in [1, 2, 4, 8, 16, 24] {
         let (mut last, mut grown) = (0, 0);
@@ -835,7 +835,15 @@ fn an_integrated_gpus_share_comes_beside_the_parts() {
 /// [`shared`] for a bound of `bound` on `free` bytes with `runners` PEs, no
 /// aperture, keeping the guest at `floor` at least.
 fn shared_within(free: u64, runners: usize, bound: u64, floor: u64) -> Option<Sizes> {
-    shared(free, runners, runners, 0, bound, floor).unwrap()
+    shared(
+        free,
+        runners,
+        runners,
+        GpuMemory::Shared.into(),
+        bound,
+        floor,
+    )
+    .unwrap()
 }
 
 /// A host that cannot give an integrated GPU its least share beside the
@@ -1443,6 +1451,7 @@ fn an_integrated_gpu_that_draws_in_a_discrete_ones_place_keeps_the_heap_its_own(
                 let state = stela_drivers::gpu::share::ShareState {
                     held: held + OPEN_HELD,
                     limit: bound,
+                    own: 0,
                 };
                 if bound >= FALLBACK_LEAST && held == HELD_AFTER_PROBE {
                     assert!(
@@ -1863,6 +1872,7 @@ fn a_16_gb_pcs_metal_device_works_in_a_quarter_of_its_ram() {
         let metal = stela_drivers::gpu::share::working_set(stela_drivers::gpu::share::ShareState {
             held: FALLBACK_OPEN,
             limit: bound,
+            own: 0,
         });
         [sizes.heap, sizes.guest, bound, metal].map(|bytes| bytes / MIB)
     });
@@ -1928,7 +1938,8 @@ fn low_ram_plans() -> [GpuPlan; 3] {
 /// 32 GB PC's 17240 MiB with 6144 MiB (`guest=17346M` with its room): the
 /// guest grows 0.55 and 1.27 GiB, the bound stays. A 2 GiB carve-out takes
 /// 1.5 GiB off the bound's target (the bounds were measured beside 512
-/// MiB). Beside an NVIDIA card only the window cap and the heap's tenth
+/// MiB), and on the 16 GB PC the plan is a [`carved`] one: its guest was
+/// 7790 MiB beside a 2504 MiB bound and 4240 MiB of heap. Beside an NVIDIA card only the window cap and the heap's tenth
 /// change anything, on 32 GB PCs.
 #[test]
 fn low_ram_pcs_split_as_expected() {
@@ -1950,7 +1961,7 @@ fn low_ram_pcs_split_as_expected() {
             [
                 [6706, 2320, 3728, 4176],
                 [8494, 256, 0, 4288],
-                [7790, 1096, 2504, 4240]
+                [9032, 512, 1216, 3552]
             ],
             // 32 GB: the guest 1.27 GiB past the 17240 MiB it had; beside an
             // NVIDIA card a whole desktop's room for the integrated GPU
@@ -2070,9 +2081,14 @@ fn an_amd_carve_out_counts_as_the_gpus_memory() {
             shared_target(free, with(MEASURED_CARVE_OUT)),
             gpu_target(free)
         );
+        // A PC short of RAM for macOS plans the room a desktop needs.
+        let room = match free < CARVED_MOST_FREE {
+            true => GPU_FLOOR,
+            false => gpu_target(free),
+        };
         assert_eq!(
             shared_target(free, with(2 * GIB)),
-            gpu_target(free) - (2 * GIB - MEASURED_CARVE_OUT)
+            room - (2 * GIB - MEASURED_CARVE_OUT)
         );
         assert_eq!(shared_target(free, with(64 * GIB)), GPU_LEAST);
         let plain = sizes(free, 8, 8, with(0)).unwrap();
@@ -2088,6 +2104,93 @@ fn an_amd_carve_out_counts_as_the_gpus_memory() {
             gpu_room(&plain, with(0)),
             page_bound(&plain, GpuMemory::Shared)
         );
+    }
+}
+
+/// A 16 GB Yoga 7 (Ryzen AI 7 350, Radeon 860M, 8 PEs) as its log gives it:
+/// `HOST MEMORY free=13032M`, a 2048 MiB carve-out, one 2 MiB aperture and
+/// 708 MiB of its pack's budget unread.
+fn yoga(carve_out: u64) -> (GpuPlan, Sizes) {
+    let plan = GpuPlan {
+        carve_out,
+        ..low_ram_plans()[0]
+    };
+    (
+        plan,
+        sizes_with_room(13032 * MIB, 8, 8, 708 * MIB, plan).unwrap(),
+    )
+}
+
+/// The Yoga's plan was `heap=3960M window=1072M pool=710M guest=6500M
+/// gpu=772M pages=1868M`, of whose 4734 MiB region 2591 were ever used in 70
+/// minutes, while macOS made a swap file. Its guest now has 644 MiB more
+/// with the same window, and the region keeps 1.4 GiB past that peak.
+#[test]
+fn a_16_gb_pc_with_a_large_carve_out_gives_macos_what_its_heap_never_used() {
+    let (plan, sizes) = yoga(2 * GIB);
+    let bound = page_bound(&sizes, GpuMemory::Shared);
+    assert_eq!(
+        [
+            sizes.heap,
+            sizes.code.window,
+            sizes.pool,
+            sizes.guest,
+            sizes.gpu,
+            bound
+        ]
+        .map(|bytes| bytes / MIB),
+        [3568, 1072, 718, 7144, 512, 1216]
+    );
+    let region = sizes.heap + sizes.gpu + sizes.aperture;
+    assert!(region >= 2591 * MIB + GIB + GIB / 4);
+    // The 3.3 GiB live of the longest session measured, at a 768 MiB
+    // window, moved to this one, and the arenas Linux's pages held.
+    let session = 3300 * GIB / 1000 + (sizes.code.window - 768 * MIB);
+    assert!(region >= session + 192 * MIB);
+    // The GPU works in what a desktop needs, more than half of it its own.
+    assert!(gpu_room(&sizes, plan) >= GPU_FLOOR);
+    // Metal is told more than the 1244 MiB of the old plan, whose budget
+    // did not count the carve-out, with the 196 MiB Linux held.
+    let told = |own| {
+        stela_drivers::gpu::share::working_set(stela_drivers::gpu::share::ShareState {
+            held: 196 * MIB,
+            limit: bound,
+            own,
+        }) / MIB
+    };
+    assert_eq!((told(plan.own()), told(0)), (1907, 755));
+    // A window chosen past the sized one still leaves macOS more than it had.
+    let chosen = with_window(sizes, 1280 * MIB);
+    assert_eq!([chosen.guest, chosen.heap].map(|b| b / MIB), [6728, 3776]);
+}
+
+/// Without a large carve-out the same PC, and any PC of 16 GiB free or more
+/// with one, plans as it did.
+#[test]
+fn only_a_large_carve_out_on_a_pc_short_of_ram_changes_the_plan() {
+    // The carve-out, then heap, window, guest, share and bound, MiB, as
+    // they were before a carved plan was one.
+    for (carve_out, was) in [
+        (0, [2464, 928, 5844, 3080, 3080]),
+        (MEASURED_CARVE_OUT, [2464, 928, 5844, 3080, 3080]),
+        (GIB, [2480, 944, 6312, 2568, 2568]),
+    ] {
+        let (plan, sizes) = yoga(carve_out);
+        assert!(!carved(13032 * MIB, plan), "{carve_out}");
+        let bound = page_bound(&sizes, GpuMemory::Shared);
+        let is = [sizes.heap, sizes.code.window, sizes.guest, sizes.gpu, bound];
+        assert_eq!(is.map(|bytes| bytes / MIB), was, "{carve_out}");
+    }
+    let (plan, _) = yoga(2 * GIB);
+    assert!(carved(CARVED_MOST_FREE - 1, plan));
+    assert!(!carved(CARVED_MOST_FREE, plan));
+    assert_eq!(
+        shared_target(CARVED_MOST_FREE, plan),
+        gpu_target(CARVED_MOST_FREE) - plan.own()
+    );
+    // Beside a discrete GPU that draws, no carve-out is worked in.
+    for memory in [GpuMemory::Own, GpuMemory::Display] {
+        assert!(!carved(13032 * MIB, GpuPlan { memory, ..plan }));
     }
 }
 

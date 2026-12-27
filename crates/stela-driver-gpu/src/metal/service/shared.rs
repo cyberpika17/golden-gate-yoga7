@@ -2229,6 +2229,13 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         })
     }
 
+    /// The device's name as macOS is given it (`MTLDevice.name`); `None`
+    /// while a call holds the service.
+    pub fn device_name(&self) -> Option<alloc::string::String> {
+        self.try_turn()
+            .map(|mut turn| turn.device().capabilities().name.clone())
+    }
+
     /// What keeps the device from Metal3 or Apple7, for the boot log
     /// ([`crate::metal::capabilities::Capabilities::family_shortfall`]);
     /// `None` for a device in both, or while a call holds the service.

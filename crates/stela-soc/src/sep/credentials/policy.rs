@@ -43,6 +43,13 @@
 //! password sheet (System Settings' Screen Recording permission did on
 //! Pajerito79's 0.6.5 test 3), and refused, the sheet never took a password.
 //!
+//! PraguePrerequisite calls `verifyPraguePrerequisitePolicy`
+//! 0xfffffe00092e6c88 (26B123 VA in the mac16j kernelcache; the others here
+//! are of another cache of that build): for any context it creates a type 9
+//! requirement, sets its state to 2 and returns success, looking at no
+//! credential, so the policy is satisfied. Prague and PraguePIN are other
+//! policies, which are not modeled.
+//!
 //! **Model.** No biometry and no watch credential exist on this machine
 //! (environment variable 6 is 0, as `InitCredentialEngine` sets it), so
 //! those children stay 1 and only PasscodeValidated satisfies the root. The
@@ -158,6 +165,8 @@ pub(super) enum Policy {
     Biometrics,
     /// `verifyPolicyDeviceOwnerAuthenticationWithWatch`'s.
     Watch,
+    /// `verifyPraguePrerequisitePolicy`'s.
+    PraguePrerequisite,
 }
 
 impl Policy {
@@ -172,6 +181,7 @@ impl Policy {
             | b"UserIdentificationWithBiometrics"
             | b"DeviceOwnerAuthenticationWithBiometrics" => Some(Self::Biometrics),
             b"DeviceOwnerAuthenticationWithWatch" => Some(Self::Watch),
+            b"PraguePrerequisite" => Some(Self::PraguePrerequisite),
             _ => None,
         }
     }
@@ -281,6 +291,11 @@ impl<'a> AclRequest<'a> {
         (self.constraint[0] == DER_BOOLEAN)
             .then_some(matches!(self.constraint, &[_, 1, value, ..] if value != 0))
     }
+}
+
+/// PraguePrerequisite: satisfied for every context, by no credential.
+pub(super) fn prague_prerequisite() -> (bool, Vec<u8>) {
+    (true, constant(true))
 }
 
 /// A boolean constraint's answer: a lone requirement, type 9 and satisfied

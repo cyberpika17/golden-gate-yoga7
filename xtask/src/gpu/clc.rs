@@ -14,14 +14,13 @@ use anyhow::Result;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
 /// Mesa for the build host with nothing but its OpenCL C compiler and the
 /// SPIR-V binding generator. The OpenCL headers are compiled in, so the tool
 /// does not depend on where the host keeps Clang's resource directory.
-const OPTIONS: [&str; 27] = [
-    "-Dcpp_rtti=false",
+const OPTIONS: [&str; 26] = [
     "-Dbuildtype=release",
     "-Dmesa-clc=enabled",
     "-Dinstall-mesa-clc=true",
@@ -49,6 +48,12 @@ const OPTIONS: [&str; 27] = [
     "-Dvalgrind=disabled",
     "-Dbuild-tests=false",
 ];
+/// Added to [`OPTIONS`] for a host LLVM built without RTTI, LLVM's own default
+/// (`LLVM_ENABLE_RTTI`), which a self-built one has. Distributions build theirs
+/// with it, and Mesa refuses to configure when the two differ, either way.
+const WITHOUT_RTTI: &str = "-Dcpp_rtti=false";
+/// Where Mesa's configuration stops when LLVM has no RTTI and Mesa would.
+const LLVM_WITHOUT_RTTI: &str = "LLVM was built without RTTI";
 /// The two programs, as Meson's targets.
 const PROGRAMS: [&str; 2] = [
     "src/compiler/clc/mesa_clc",
@@ -139,9 +144,6 @@ fn programs(path: &Path, jobs: u16) -> Result<std::result::Result<Vec<PathBuf>, 
     let current = build.join("build.ninja").is_file()
         && fs::read_to_string(&record).is_ok_and(|recorded| recorded == arguments);
     if !current {
-        if build.is_dir() {
-            fs::remove_dir_all(&build)?;
-        }
         let _ = fs::remove_file(&record);
         // The host's own pkgconf/pkg-config, which knows where its libraries are,
         // else the program the pkg-config wheel wraps: the wheel's launcher,
@@ -158,15 +160,23 @@ fn programs(path: &Path, jobs: u16) -> Result<std::result::Result<Vec<PathBuf>, 
             &native,
             format!("[binaries]\npkg-config = '{pkg_config}'\n"),
         )?;
-        let output = Command::new(tool("meson", GENERATORS)?)
-            .arg("setup")
-            .arg(&build)
-            .arg(third_party("mesa"))
-            .arg("--native-file")
-            .arg(&native)
-            .args(OPTIONS)
-            .env("PATH", path)
-            .output()?;
+        let meson = tool("meson", GENERATORS)?;
+        let output = configured(|extra| {
+            // What a refused configuration leaves behind is not taken up again.
+            if build.is_dir() {
+                fs::remove_dir_all(&build)?;
+            }
+            Ok(Command::new(&meson)
+                .arg("setup")
+                .arg(&build)
+                .arg(third_party("mesa"))
+                .arg("--native-file")
+                .arg(&native)
+                .args(OPTIONS)
+                .args(extra)
+                .env("PATH", path)
+                .output()?)
+        })?;
         if !output.status.success() {
             let log = String::from_utf8_lossy(&output.stdout);
             let kept = directory.join("meson-log.txt");
@@ -204,6 +214,21 @@ fn programs(path: &Path, jobs: u16) -> Result<std::result::Result<Vec<PathBuf>, 
         .iter()
         .map(|program| build.join(format!("{program}{}", std::env::consts::EXE_SUFFIX)))
         .collect()))
+}
+
+/// What `configure` gives for [`OPTIONS`] alone, or with [`WITHOUT_RTTI`] when
+/// Mesa stops because its LLVM has none. Mesa's own check decides, as only
+/// Meson knows which LLVM it finds.
+fn configured(mut configure: impl FnMut(&[&str]) -> Result<Output>) -> Result<Output> {
+    let output = configure(&[])?;
+    let stopped = !output.status.success()
+        && meson_error(&String::from_utf8_lossy(&output.stdout))
+            .is_some_and(|error| error.contains(LLVM_WITHOUT_RTTI));
+    if stopped {
+        configure(&[WITHOUT_RTTI])
+    } else {
+        Ok(output)
+    }
 }
 
 /// The error Meson stopped at, from its output: the text after "ERROR: ".
@@ -248,6 +273,66 @@ mod tests {
             Some("Dependency \"LLVMSPIRVLib\" not found, tried pkgconfig")
         );
         assert_eq!(meson_error("fine\n"), None);
+    }
+
+    /// The check is Mesa's (`meson.build`, beside `_llvm_rtti`): it stops when
+    /// LLVM and `cpp_rtti` differ, and `cpp_rtti` is on unless turned off.
+    #[cfg(unix)]
+    #[test]
+    fn mesa_clc_is_configured_for_an_llvm_with_rtti_and_for_one_without() {
+        use std::os::unix::process::ExitStatusExt;
+        let configure = |llvm_has_rtti: bool| {
+            let mut runs = 0;
+            let output = configured(|extra| {
+                runs += 1;
+                let mesa_has_rtti = !OPTIONS
+                    .iter()
+                    .chain(extra)
+                    .any(|option| *option == "-Dcpp_rtti=false");
+                let (exit, text) = match (llvm_has_rtti, mesa_has_rtti) {
+                    (true, false) => (
+                        1,
+                        "meson.build:2054:8: ERROR: Problem encountered: LLVM was built with \
+                         RTTI, cannot build Mesa with RTTI disabled. Remove cpp_rtti disable \
+                         switch or use LLVM built without LLVM_ENABLE_RTTI.\n",
+                    ),
+                    (false, true) => (
+                        1,
+                        "meson.build:2056:8: ERROR: Problem encountered: LLVM was built without \
+                         RTTI, so Mesa must also disable RTTI. Use an LLVM built with \
+                         LLVM_ENABLE_RTTI or add cpp_rtti=false.\n",
+                    ),
+                    _ => (0, "Found ninja\n"),
+                };
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(exit << 8),
+                    stdout: text.into(),
+                    stderr: Vec::new(),
+                })
+            })
+            .unwrap();
+            (output.status.success(), runs)
+        };
+        assert_eq!(configure(true), (true, 1));
+        assert_eq!(configure(false), (true, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_configuration_error_is_not_tried_again() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut runs = 0;
+        let output = configured(|_| {
+            runs += 1;
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: "meson.build:1:0: ERROR: Dependency \"LLVMSPIRVLib\" not found\n".into(),
+                stderr: Vec::new(),
+            })
+        })
+        .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(runs, 1);
     }
 
     #[test]

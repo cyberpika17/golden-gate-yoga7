@@ -255,12 +255,13 @@ pub struct Stats {
     /// Merges of the newest two segments, and full merges.
     pub pairs: u64,
     pub merges: u64,
-    /// Times the store began shedding, and the most bytes the laid-out
-    /// segments held.
+    /// Times the store began shedding, those of them for the heap (the rest
+    /// for the pack's share), and the most bytes the laid-out segments held.
     pub sheds: u64,
+    pub heap_sheds: u64,
     pub resident_peak: u64,
-    /// Reads of the file merges made, their bytes, and merges given up
-    /// because a read failed.
+    /// Reads of the file merges made, to lay out their segment and to write
+    /// it, their bytes, and merges given up because a read failed.
     pub file_reads: u64,
     pub file_read_bytes: u64,
     pub abandoned: u64,
@@ -561,6 +562,7 @@ impl<'a> Writer<'a> {
             self.shedding = true;
             entries.shed(true);
             self.stats.sheds += 1;
+            self.stats.heap_sheds += u64::from(reason == ShedReason::Heap);
             let bit = 1 << reason as u8;
             if self.reported & bit == 0 {
                 self.reported |= bit;
@@ -626,6 +628,7 @@ impl<'a> Writer<'a> {
         if !self.shedding {
             self.shedding = true;
             self.stats.sheds += 1;
+            self.stats.heap_sheds += 1;
         }
         entries.shed(true);
         let mut lost = self.waiting.iter().map(|layout| layout.records()).sum();
@@ -1103,7 +1106,10 @@ impl<'a> Writer<'a> {
         let fetch = self.fetch.take().expect("asked");
         let mut filled = Vec::with_capacity(fetch.reads.len());
         for (into, id) in fetch.reads {
-            filled.push((into, self.reads.take_ended(id)??));
+            let read = self.reads.take_ended(id)??;
+            self.stats.file_reads += 1;
+            self.stats.file_read_bytes += read.len() as u64;
+            filled.push((into, read));
         }
         streamed.fill(offset, bytes, &filled);
         Some(true)

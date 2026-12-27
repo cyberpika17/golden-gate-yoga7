@@ -209,6 +209,18 @@ const KEK_DOMAIN: &[u8] = b"Stela SEP keybag KEK v1\0";
 const DEVICE_DOMAIN: &[u8] = b"Stela SEP keybag device seed v1\0";
 const PASSCODE_DOMAIN: &[u8] = b"Stela SEP keybag passcode seed v1\0";
 const MAC_DOMAIN: &[u8] = b"Stela SEP keybag blob v1\0";
+const FIRST_UNLOCK_DOMAIN: &[u8] = b"Stela SEP keybag first unlock v1\0";
+const CLASS_DOMAIN: &[u8] = b"Stela SEP keybag class key v1\0";
+const DESCRIPTOR_DOMAIN: &[u8] = b"Stela SEP keybag key descriptors v1\0";
+
+/// The key classes, by Security's names for them (`SecDbKeychainItem.m`,
+/// `key_class_*`; the numbers are AppleKeyStore's). The second of each pair
+/// is the ThisDeviceOnly one, and 12 needs a passcode to be set. Class F
+/// (13) is of no bag: `reference_key` serves it.
+const WHEN_UNLOCKED: [u32; 2] = [6, 9];
+const AFTER_FIRST_UNLOCK: [u32; 2] = [7, 10];
+const ALWAYS: [u32; 2] = [8, 11];
+const WHEN_PASSCODE_SET: u32 = 12;
 
 /// Said once per boot, when the first bag is created or loaded.
 pub(super) const AT_REST: &str = "user data protection uses a key stored on this disk; it stops a wrong passcode at the login window, but not someone who reads the disk.";
@@ -575,8 +587,10 @@ struct Bag {
     device: Zeroizing<[u8; KEY_BYTES]>,
     /// The opened passcode seed, while the bag is unlocked.
     passcode: Option<Zeroizing<[u8; KEY_BYTES]>>,
-    /// Whether the passcode opened this instance since it was loaded.
-    been_unlocked: bool,
+    /// The secret of the after-first-unlock classes: derived from the
+    /// passcode seed when this instance is first opened ([`first_unlock`])
+    /// and kept while it is loaded, also when a lock drops the seed itself.
+    first_unlock: Option<Zeroizing<[u8; KEY_BYTES]>>,
     /// Lock assertions held on this instance: while any is held, a lock
     /// leaves the passcode seed open and waits for the last drop.
     assertions: u32,
@@ -595,7 +609,7 @@ impl Bag {
             } else {
                 NO_PIN
             }
-            | if self.been_unlocked || !self.header.has_passcode() {
+            | if self.first_unlock.is_some() || !self.header.has_passcode() {
                 BEEN_UNLOCKED
             } else {
                 0
@@ -605,17 +619,18 @@ impl Bag {
     /// The same bag, locked as if just loaded: a bound instance answers to
     /// its own passcode check.
     fn reopened(&self) -> Self {
+        let passcode = if self.header.has_passcode() {
+            None
+        } else {
+            self.passcode.clone()
+        };
         Self {
             header: self.header.clone(),
             device_sealed: self.device_sealed,
             passcode_sealed: self.passcode_sealed,
             device: self.device.clone(),
-            passcode: if self.header.has_passcode() {
-                None
-            } else {
-                self.passcode.clone()
-            },
-            been_unlocked: !self.header.has_passcode(),
+            first_unlock: passcode.as_deref().map(first_unlock),
+            passcode,
             assertions: 0,
             lock_pending: false,
         }
@@ -656,6 +671,24 @@ fn mac(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
         mac.update(part);
     }
     Zeroizing::new(mac.finalize().into_bytes().into())
+}
+
+/// The after-first-unlock secret of the bag with passcode seed `seed`. It
+/// does not give the seed back, so a locked bag that keeps it still cannot
+/// make the while-unlocked class keys.
+fn first_unlock(seed: &[u8; KEY_BYTES]) -> Zeroizing<[u8; KEY_BYTES]> {
+    mac(seed, &[FIRST_UNLOCK_DOMAIN])
+}
+
+/// Why a bag gives no class key ([`Keybags::class_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoClassKey {
+    /// No bag is loaded at the handle.
+    NotLoaded,
+    /// The class is not available in the bag's lock state.
+    Locked,
+    /// Not a class of a user keybag.
+    UnknownClass,
 }
 
 fn random<const N: usize>(entropy: &mut dyn super::super::Entropy) -> Result<Zeroizing<[u8; N]>> {
@@ -812,7 +845,7 @@ impl Keybags {
             )?)
         };
         Ok(Bag {
-            been_unlocked: passcode.is_some(),
+            first_unlock: passcode.as_deref().map(first_unlock),
             assertions: 0,
             lock_pending: false,
             header,
@@ -890,8 +923,8 @@ impl Keybags {
                     device_sealed,
                     passcode_sealed: [0; SEALED_BYTES],
                     device,
+                    first_unlock: Some(first_unlock(&seed)),
                     passcode: Some(seed),
-                    been_unlocked: true,
                     assertions: 0,
                     lock_pending: false,
                 };
@@ -908,7 +941,7 @@ impl Keybags {
                     return Err(self.refuse_shape("save query length", query.len() as u64, note));
                 }
                 let blob = self.blob(self.find(handle)?);
-                Ok(Outcome::Reply(reply_blob(&blob)))
+                Ok(Outcome::Reply(reply_blob(&blob).to_vec()))
             }
             Request::Load { blob } => {
                 self.report(AT_REST, note);
@@ -930,7 +963,7 @@ impl Keybags {
             }
             Request::Uuid { handle } => {
                 let uuid = self.find(handle)?.header.uuid;
-                Ok(Outcome::Reply(reply_blob(&uuid)))
+                Ok(Outcome::Reply(reply_blob(&uuid).to_vec()))
             }
             Request::Bind {
                 handle,
@@ -1181,6 +1214,44 @@ impl Keybags {
             .ok_or(refuse!("SEP keybag handle is not loaded"))
     }
 
+    /// The key that authenticates the descriptors of keys bound to the bag at
+    /// `handle`: the bag's own, whatever its lock state, so that a locked bag
+    /// can tell its own key, unavailable for now, from a foreign one.
+    pub(super) fn descriptor_key(
+        &self,
+        handle: i32,
+    ) -> core::result::Result<Zeroizing<[u8; 32]>, NoClassKey> {
+        let bag = self.find(handle).map_err(|_| NoClassKey::NotLoaded)?;
+        Ok(mac(&self.bag_key(&bag.header.uuid), &[DESCRIPTOR_DOMAIN]))
+    }
+
+    /// The key of `class` in the bag at `handle`, while its lock state gives
+    /// it. It derives from the bag key and a seed, both of which a secret
+    /// change keeps, so keys bound to the class outlive one.
+    pub(super) fn class_key(
+        &self,
+        handle: i32,
+        class: u32,
+    ) -> core::result::Result<Zeroizing<[u8; 32]>, NoClassKey> {
+        let bag = self.find(handle).map_err(|_| NoClassKey::NotLoaded)?;
+        let seed = if ALWAYS.contains(&class) {
+            Some(&bag.device)
+        } else if AFTER_FIRST_UNLOCK.contains(&class) {
+            bag.first_unlock.as_ref()
+        } else if WHEN_UNLOCKED.contains(&class) {
+            bag.passcode.as_ref()
+        } else if class == WHEN_PASSCODE_SET {
+            bag.passcode.as_ref().filter(|_| bag.header.has_passcode())
+        } else {
+            return Err(NoClassKey::UnknownClass);
+        };
+        let seed = seed.ok_or(NoClassKey::Locked)?;
+        Ok(mac(
+            &self.bag_key(&bag.header.uuid),
+            &[CLASS_DOMAIN, &class.to_be_bytes(), &**seed],
+        ))
+    }
+
     /// The `ss` state of the bag at `handle`, when one is loaded there.
     pub(super) fn state(&self, handle: i32) -> Option<u32> {
         self.find(handle).ok().map(Bag::state)
@@ -1264,8 +1335,8 @@ impl Keybags {
                 .map_err(|_| stela_contracts::Refusal::from(BAD_PASSCODE))?;
                 let bag = self.find_mut(handle)?;
                 let changed = bag.passcode.is_none();
+                bag.first_unlock = Some(first_unlock(&seed));
                 bag.passcode = Some(seed);
-                bag.been_unlocked = true;
                 bag.lock_pending = false;
                 let state = bag.state();
                 self.progress(UNLOCKED);
@@ -1369,8 +1440,8 @@ impl Keybags {
             bag.passcode_sealed = passcode_sealed;
             bag.header = header.clone();
             if !header.has_passcode() {
+                bag.first_unlock = Some(first_unlock(seed));
                 bag.passcode = Some(Zeroizing::new(*seed));
-                bag.been_unlocked = true;
             }
             changed = true;
         }
@@ -1410,10 +1481,12 @@ fn unlocked_reply(reply: Unlocked, state: u32, flags: u64) -> Vec<u8> {
 }
 
 /// A reply blob: u32 length, the bytes, zero padding to four.
-fn reply_blob(bytes: &[u8]) -> Vec<u8> {
-    let mut fields = (bytes.len() as u32).to_le_bytes().to_vec();
+pub(super) fn reply_blob(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut fields = Zeroizing::new(Vec::with_capacity(4 + bytes.len().next_multiple_of(4)));
+    fields.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     fields.extend_from_slice(bytes);
-    fields.resize(fields.len().next_multiple_of(4), 0);
+    let padded = fields.len().next_multiple_of(4);
+    fields.resize(padded, 0);
     fields
 }
 

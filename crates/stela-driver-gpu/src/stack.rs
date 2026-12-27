@@ -64,6 +64,9 @@ pub struct Kernel {
     pub chip: fn(Control) -> Option<u32>,
     /// The bytes of device memory the driver makes available.
     pub memory_bytes: fn(Control) -> Option<u64>,
+    /// The compute units of the bound chip that work, by the driver's query
+    /// ioctl, for macOS's System Information; `None` for a driver not asked.
+    pub compute_units: Option<fn(Control) -> Option<u32>>,
     /// For a driver whose recovery from a hung GPU holds back every later
     /// close of its files, how it tells whether it reset the GPU, so a GPU
     /// it reset during its first work is left unreleased.
@@ -72,6 +75,10 @@ pub struct Kernel {
     /// boot log's one summary of the GPU: its family, the firmware versions
     /// it runs and the memory it found.
     pub describe: Option<fn(Control) -> Option<String>>,
+    /// The bound GPU's clocks, load, power and temperature now, by the
+    /// driver's query ioctls, for `--profile`; nouveau's come from its own
+    /// events, and the Intel drivers have no such query here.
+    pub sensors: Option<fn(Control) -> Option<String>>,
     /// The driver's DRM version, its `struct drm_driver`'s major, minor and
     /// patchlevel, which the build reads from its source
     /// ([`crate::drm_version`]), so the boot names it without opening a file
@@ -281,8 +288,10 @@ pub static NVIDIA: GpuStack = GpuStack {
         discovered_integrated: None,
         chip: crate::nouveau_chip::query::chipset,
         memory_bytes: crate::nouveau_chip::query::memory_bytes,
+        compute_units: None,
         reset: None,
         describe: None,
+        sensors: None,
         version: versions::NOUVEAU,
         reads_rom: false,
         unloads_on_boot_cpu: false,
@@ -326,6 +335,7 @@ pub static AMD: GpuStack = GpuStack {
         }),
         chip: crate::amdgpu::query::family,
         memory_bytes: crate::amdgpu::query::memory_bytes,
+        compute_units: Some(crate::amdgpu::query::compute_units),
         // A hung GPU's recovery holds back the VM work every later close of
         // a file waits for, which on Navi 21 has not been seen to end.
         reset: Some(Reset {
@@ -333,6 +343,7 @@ pub static AMD: GpuStack = GpuStack {
             state: crate::amdgpu::query::reset_state,
         }),
         describe: Some(crate::amdgpu::query::describe),
+        sensors: Some(crate::amdgpu::query::sensors),
         version: versions::AMDGPU,
         reads_rom: true,
         unloads_on_boot_cpu: true,
@@ -393,8 +404,10 @@ pub static INTEL: GpuStack = GpuStack {
         discovered_integrated: None,
         chip: crate::xe::query::chip,
         memory_bytes: crate::xe::query::memory_bytes,
+        compute_units: None,
         reset: None,
         describe: Some(crate::xe::query::describe),
+        sensors: None,
         version: versions::XE,
         reads_rom: true,
         unloads_on_boot_cpu: false,
@@ -469,8 +482,10 @@ pub static INTEL_I915: GpuStack = GpuStack {
         discovered_integrated: None,
         chip: crate::i915::query::chip,
         memory_bytes: crate::i915::query::memory_bytes,
+        compute_units: None,
         reset: None,
         describe: Some(crate::i915::query::describe),
+        sensors: None,
         version: versions::I915,
         // The display code's VBT falls back to the PCI ROM through
         // `intel_rom_pci` (`intel_bios.c`), as xe's does.

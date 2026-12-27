@@ -168,23 +168,28 @@ fn derive(root: &[u8; 32], kind: u32, options: u32, seed: &[u8; SEED_BYTES]) -> 
         mac.update(&counter.to_be_bytes());
         let candidate = Zeroizing::new(<[u8; 32]>::from(mac.finalize().into_bytes()));
         if let Ok(secret) = SecretKey::from_slice(candidate.as_ref()) {
-            // Apple's compact convention is min(y, p-y), not SEC1 parity.
-            // Select the corresponding scalar (d or n-d), preserving the
-            // private/public pair. The compared coordinates are public.
-            let point = secret.public_key().to_encoded_point(false);
-            let y = U256::from_be_slice(point.y().unwrap());
-            let negate = Choice::from(u8::from(PRIME.wrapping_sub(&y) < y));
-            let scalar = Zeroizing::new(secret.to_nonzero_scalar());
-            let negated = Zeroizing::new(-*scalar);
-            let normalized = Zeroizing::new(p256::NonZeroScalar::conditional_select(
-                &scalar, &negated, negate,
-            ));
-            let bytes = Zeroizing::new(normalized.to_repr());
-            return SecretKey::from_bytes(&bytes)
-                .map_err(|_| refuse!("SEP compact scalar is invalid"));
+            return compact(&secret);
         }
     }
     Err(refuse!("SEP reference-key scalar derivation exhausted"))
+}
+
+/// `secret` or its negation, whichever has the point a compact public key
+/// (its x alone) stands for.
+pub(super) fn compact(secret: &SecretKey) -> Result<SecretKey> {
+    // Apple's compact convention is min(y, p-y), not SEC1 parity.
+    // Select the corresponding scalar (d or n-d), preserving the
+    // private/public pair. The compared coordinates are public.
+    let point = secret.public_key().to_encoded_point(false);
+    let y = U256::from_be_slice(point.y().unwrap());
+    let negate = Choice::from(u8::from(PRIME.wrapping_sub(&y) < y));
+    let scalar = Zeroizing::new(secret.to_nonzero_scalar());
+    let negated = Zeroizing::new(-*scalar);
+    let normalized = Zeroizing::new(p256::NonZeroScalar::conditional_select(
+        &scalar, &negated, negate,
+    ));
+    let bytes = Zeroizing::new(normalized.to_repr());
+    SecretKey::from_bytes(&bytes).map_err(|_| refuse!("SEP compact scalar is invalid"))
 }
 
 fn authenticator(root: &[u8; 32], metadata: &[u8]) -> Hmac<Sha256> {

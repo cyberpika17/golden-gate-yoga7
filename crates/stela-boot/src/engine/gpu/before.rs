@@ -358,7 +358,7 @@ fn amd_claim_notes(observed: &Observed<'_>, ips: Option<&[stela_boot_core::amd_d
     let carve_out = match read(discovery::RCC_CONFIG_MEMSIZE) {
         u32::MAX => String::from("was not read (RCC_CONFIG_MEMSIZE reads all ones)"),
         megabytes => {
-            format!("is {megabytes}M (RCC_CONFIG_MEMSIZE), which the share does not count")
+            format!("is {megabytes}M (RCC_CONFIG_MEMSIZE)")
         }
     };
     let share = crate::native_memory::gpu_share();
@@ -376,24 +376,31 @@ fn amd_claim_notes(observed: &Observed<'_>, ips: Option<&[stela_boot_core::amd_d
         ));
         return;
     }
+    // The share and the heap's slack past what the engine keeps
+    // (`host_memory::page_bound`).
+    let bound = crate::native_memory::gpu_page_limit().map_or(share, |pages| pages as u64 * 4096);
     #[cfg(feature = "nvk")]
     let told = format!(
-        "; Metal tells the guest at most {}M, 0.8M less for each 1M Linux holds as it opens",
+        ", of which Metal's budget counts {}M; Metal tells the guest at most {}M, 0.8M less for \
+         each 1M Linux holds as it opens",
+        mib(crate::native_memory::gpu_own()),
         mib(stela_drivers::gpu::metal::device::share::working_set(
             stela_drivers::gpu::metal::device::share::ShareState {
                 held: 0,
-                limit: share,
+                limit: bound,
+                own: crate::native_memory::gpu_own(),
             }
         ))
     );
     #[cfg(not(feature = "nvk"))]
     let told = String::new();
     output::arguments(format_args!(
-        "GPU {address}: integrated: its share of RAM is {}M, the most Linux may hold (the page \
-         catalog's limit); amdgpu caps its GTT at it and TTM's page limit is {}M; its VRAM \
-         carve-out {carve_out}{told}\n",
+        "GPU {address}: integrated: its share of RAM is {}M, and Linux may hold at most {}M (the \
+         page catalog's limit); amdgpu caps its GTT at that and TTM's page limit is {}M; its \
+         VRAM carve-out {carve_out}{told}\n",
         mib(share),
-        mib(share.saturating_mul(2))
+        mib(bound),
+        mib(bound.saturating_mul(2))
     ));
 }
 

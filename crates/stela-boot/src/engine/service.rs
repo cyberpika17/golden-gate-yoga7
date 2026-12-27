@@ -566,6 +566,9 @@ impl Service {
             if let Some(request) = super::lid::take_request() {
                 devices.serve(|devices| lid_request(devices, request));
             }
+            if let Some(usage) = super::aml::take_brightness_key() {
+                devices.serve(|devices| brightness_key(devices, usage));
+            }
             super::battery::serve(devices);
             lap.part_of(Part::Nor, |_| drivers);
         }
@@ -943,6 +946,27 @@ fn lid_request(devices: &mut stela_soc::machine::AppleDevices, request: super::l
             }
         }
         super::lid::Request::Wake => {}
+    }
+}
+
+/// Whether the boot log has named a brightness key given to the guest.
+static BRIGHTNESS_NAMED: AtomicBool = AtomicBool::new(false);
+
+/// A brightness key the host's panel followed, pressed on the guest's
+/// keyboard too. One line for the first.
+fn brightness_key(devices: &mut stela_soc::machine::AppleDevices, usage: u16) {
+    let given = devices.consumer_tap(usage);
+    if BRIGHTNESS_NAMED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    match given {
+        Ok(()) => output::arguments(format_args!(
+            "BACKLIGHT keys: also sent to macOS as HID Consumer 6Fh and 70h; the panel's \
+             backlight stays the host's\n"
+        )),
+        Err(error) => {
+            output::arguments(format_args!("BACKLIGHT keys: not sent to macOS: {error}\n"))
+        }
     }
 }
 

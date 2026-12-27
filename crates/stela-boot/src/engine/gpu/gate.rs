@@ -27,6 +27,7 @@ use core::{
 use stela_boot_core::{
     gpu_fault::{self, FaultLines},
     gpu_loss::{self, SilentLines},
+    gpu_triage::is_unclaimed_feature,
 };
 use stela_contracts::gate::{BundleReport, GateService, MemoryRange, window};
 pub(in crate::engine) use stela_drivers::gpu::metal::deferred::Taker;
@@ -457,6 +458,8 @@ unsafe fn with_interrupts<R>(body: impl FnOnce() -> R) -> R {
 /// opening is followed by the kernel's lines of the fault.
 fn report(reason: &str) {
     static SEEN: Seen<512> = Seen::new();
+    // Harmless and many: apart, so they leave the refusals their table.
+    static UNCLAIMED: Seen<64> = Seen::new();
     if let Some(dump) = reason.strip_prefix(fault_dump::PREFIX) {
         output::arguments(format_args!("GPU FAULT {dump}\n"));
         if let Some(fault) = fault_dump::opening_fault(reason) {
@@ -466,7 +469,12 @@ fn report(reason: &str) {
         }
         return;
     }
-    if let Some(unheld) = SEEN.first_time(reason) {
+    let unheld = if is_unclaimed_feature(reason) {
+        UNCLAIMED.first_time(reason)
+    } else {
+        SEEN.first_time(reason)
+    };
+    if let Some(unheld) = unheld {
         output::arguments(format_args!("GPU REFUSED {reason}{unheld}\n"));
     }
     // A reopen that failed may leave macOS no GPU: the next pump decides,
@@ -1013,7 +1021,7 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
     // With `--profile`: the GPU's own time per pass, conversion and copy.
     if pass_times::pass_profile() {
         static UNTIMED: AtomicBool = AtomicBool::new(false);
-        for service in shared().iter() {
+        for (index, service) in shared().iter().enumerate() {
             if service.has_timestamps() == Some(false) && !UNTIMED.swap(true, Ordering::Relaxed) {
                 output::arguments(format_args!(
                     "GPU PASSES unavailable: the device has no timestamp queries\n"
@@ -1023,6 +1031,10 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
                 && passes.command_buffers != 0
             {
                 output::arguments(format_args!("{passes}\n"));
+            }
+            // The clocks those times were taken at.
+            if let Some(read) = served_gpu(index).and_then(client::sensors) {
+                output::arguments(format_args!("GPU CLOCKS {read}\n"));
             }
         }
     }
@@ -1599,6 +1611,7 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
             function: bound.drm.function.into(),
         },
         chip,
+        revision: bound.drm.revision,
         // A GPU in a Thunderbolt enclosure reaches Stela as the function
         // firmware enumerated, like any other in a slot.
         attachment: Attachment {
@@ -1619,6 +1632,9 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
         }
         watch
     });
+    if let (Some(watch), Some(ask)) = (watch, bound.stack.kernel.sensors) {
+        client::keep_sensors(index, watch, ask);
+    }
     let mut opened = None;
     run(top, &mut || {
         construct();
@@ -2028,6 +2044,38 @@ fn settle(service: &Shared, tsc_hz: u64) -> QuiesceStatus {
     }
 }
 
+/// Writes what the GPU of service `index` is into its gate's node, for
+/// macOS's System Information: its Metal device's name, PCI IDs and compute
+/// units, all read from the GPU or named by its IDs.
+fn identify(tree: &mut DeviceTree, index: usize, service: &Shared) {
+    let Some((bound, gpu)) =
+        served_gpu(index).and_then(|bound| Some((bound, installed()?.start.bound.get(bound)?)))
+    else {
+        return;
+    };
+    let identity = stela_gpu::Identity {
+        model: service.device_name().unwrap_or_else(|| gpu.market.clone()),
+        vendor: gpu.drm.vendor,
+        device: gpu.drm.device,
+        revision: gpu.drm.revision,
+        cores: client::compute_units(bound),
+    };
+    match stela_gpu::set_identity(tree, index, &identity) {
+        Ok(()) => output::arguments(format_args!(
+            "GPU {}: macOS is told \"{}\" {:04x}:{:04x} rev {:02x} cores={:?}\n",
+            gpu.name,
+            identity.model,
+            identity.vendor,
+            identity.device,
+            identity.revision,
+            identity.cores,
+        )),
+        Err(error) => {
+            crate::status::warn(&format!("GPU {index}'s identity has no place: {error}"));
+        }
+    }
+}
+
 /// Add each service's gate node to `tree`, for what the board mounts there.
 pub(in crate::engine) fn place(
     tree: &mut DeviceTree,
@@ -2035,7 +2083,10 @@ pub(in crate::engine) fn place(
     let mut gates = Vec::new();
     for (index, service) in shared().iter().enumerate() {
         match stela_gpu::place_gpu_gate(tree, index, window::BYTES) {
-            Ok(placement) => gates.push((placement, service.clone() as Arc<dyn GateService>)),
+            Ok(placement) => {
+                gates.push((placement, service.clone() as Arc<dyn GateService>));
+                identify(tree, index, service);
+            }
             Err(error) => {
                 crate::status::warn(&format!("GPU {index}'s gate has no place: {error}"));
             }

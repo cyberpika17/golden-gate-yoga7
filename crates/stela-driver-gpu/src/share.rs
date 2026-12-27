@@ -17,8 +17,15 @@
 //! (1763M for 1045M held); on another session, 2058M for 1326M. So an
 //! allocation is taken to cost [`GROWTH`] times its bytes in pages, and
 //! what the guest held at the device's first allocation, with Linux's pages
-//! then, is the base the growth starts from. The share's VRAM carve-out is
-//! not counted in: it holds what the driver placed first.
+//! then, is the base the growth starts from.
+//!
+//! Those hosts' firmware gave the GPU a VRAM carve-out of 512 MiB, which
+//! holds what the driver placed first and is not counted in. A larger one is
+//! the GPU's own memory beside the share, where amdgpu puts buffers before
+//! it takes a page ([`ShareState::own`]): a Radeon 860M with a 2 GiB
+//! carve-out held 1104 MiB of the device's blocks with 95 MiB of Linux's
+//! pages. The estimate and the guest's working set count what is past the
+//! 512 MiB; what Linux really holds is still kept to the share itself.
 //!
 //! Guest RAM the device imports (IOSurfaces, no-copy buffers, heaps the CPU
 //! reaches) is none of the share's: its pages are the guest's own, and Linux
@@ -57,6 +64,17 @@ pub struct ShareState {
     pub held: u64,
     /// The share's bytes.
     pub limit: u64,
+    /// The memory the GPU has of its own beside the share: an AMD integrated
+    /// GPU's VRAM carve-out past the 512 MiB the share's rules were measured
+    /// beside (`host_memory::GpuPlan::own`), zero for any other.
+    pub own: u64,
+}
+
+impl ShareState {
+    /// All the GPU works in: the share and its own memory.
+    fn whole(self) -> u64 {
+        self.limit.saturating_add(self.own)
+    }
 }
 
 /// What the device saw at its first allocation.
@@ -286,13 +304,14 @@ fn growth(bytes: u64) -> u64 {
     bytes.saturating_mul(GROWTH.0) / GROWTH.1
 }
 
-/// The memory the guest is told it works in: what the share has left past
-/// the margin, at [`GROWTH`] driver bytes for each of the guest's.
+/// The memory the guest is told it works in: what the share and the GPU's
+/// own memory ([`ShareState::own`]) have left past the margin, at
+/// [`GROWTH`] driver bytes for each of the guest's.
 pub fn working_set(state: ShareState) -> u64 {
     let left = state
-        .limit
+        .whole()
         .saturating_sub(state.held)
-        .saturating_sub(margin(state.limit));
+        .saturating_sub(margin(state.whole()));
     left.saturating_mul(GROWTH.1) / GROWTH.0
 }
 
@@ -309,7 +328,10 @@ fn taken(state: ShareState, settled: Option<Settled>, guest: u64) -> u64 {
 
 /// Whether an allocation of `request` bytes must be refused, the device
 /// holding `guest` bytes now, imported guest RAM aside, and the share being
-/// in `state`.
+/// in `state`: where the estimate would pass all the GPU works in, or
+/// Linux's pages the share. Of a request, the part the GPU's own memory
+/// ([`ShareState::own`]) still holds takes no page: what is left of it with
+/// everything the device holds taken as placed there first.
 pub fn refuses(
     state: ShareState,
     base: Base,
@@ -320,10 +342,18 @@ pub fn refuses(
     let estimate = base
         .held
         .saturating_add(growth(guest.saturating_sub(base.guest)));
-    let past = |pages: u64, kept: u64| {
-        pages.saturating_add(growth(request)).saturating_add(kept) > state.limit
+    let past = |held: u64, more: u64, kept: u64, limit: u64| {
+        held.saturating_add(more).saturating_add(kept) > limit
     };
-    past(estimate, margin(state.limit)) || past(taken(state, settled, guest), reserve(state.limit))
+    let whole = state.whole();
+    let pages = growth(request).saturating_sub(state.own.saturating_sub(growth(guest)));
+    past(estimate, growth(request), margin(whole), whole)
+        || past(
+            taken(state, settled, guest),
+            pages,
+            reserve(state.limit),
+            state.limit,
+        )
 }
 
 #[cfg(test)]
@@ -340,6 +370,7 @@ mod tests {
             Some(ShareState {
                 held: 0,
                 limit: 2560 * MIB,
+                own: 0,
             })
         }
         assert!(budget(Some(state), false).is_none());
@@ -372,6 +403,7 @@ mod tests {
         let state = ShareState {
             held: 480 * MIB,
             limit: 2560 * MIB,
+            own: 0,
         };
         assert_eq!(margin(state.limit), 160 * MIB);
         assert_eq!(working_set(state), 1536 * MIB);
@@ -379,13 +411,88 @@ mod tests {
         let small = ShareState {
             held: 200 * MIB,
             limit: 512 * MIB,
+            own: 0,
         };
         assert_eq!(working_set(small), 198 * MIB + MIB * 2 / 5);
         let full = ShareState {
             held: 2560 * MIB,
             limit: 2560 * MIB,
+            own: 0,
         };
         assert_eq!(working_set(full), 0);
+    }
+
+    /// The Yoga's plan: a 1216 MiB share beside 1536 MiB of a 2 GiB
+    /// carve-out past the 512 the rules were measured beside, 196 MiB of
+    /// Linux's pages as the device opened.
+    const YOGA: ShareState = ShareState {
+        held: 196 * MIB,
+        limit: 1216 * MIB,
+        own: 1536 * MIB,
+    };
+
+    #[test]
+    fn the_guest_is_told_the_gpus_own_memory_too() {
+        assert_eq!(working_set(YOGA) / MIB, 1907);
+        assert_eq!(working_set(ShareState { own: 0, ..YOGA }) / MIB, 755);
+        // The share's end is the end where the GPU has nothing of its own.
+        let full = ShareState {
+            held: 1216 * MIB,
+            ..YOGA
+        };
+        assert_eq!(working_set(ShareState { own: 0, ..full }), 0);
+        assert!(working_set(full) < 1536 * MIB);
+    }
+
+    /// The Yoga held up to 1104 MiB of blocks with 95 MiB of Linux's pages
+    /// (192 in arenas), in its carve-out. The share alone refuses that far
+    /// short of the working set the guest is told; with the GPU's own memory
+    /// counted all of it is given, and no more.
+    #[test]
+    fn a_large_carve_out_holds_what_the_share_alone_would_refuse() {
+        let base = Base {
+            held: YOGA.held,
+            guest: 0,
+        };
+        let settled = |guest| {
+            Some(Settled {
+                held: YOGA.held,
+                guest,
+            })
+        };
+        let alone = ShareState { own: 0, ..YOGA };
+        let held = 1104 * MIB;
+        assert!(refuses(alone, base, settled(held), held, 8 * MIB));
+        assert!(!refuses(YOGA, base, settled(held), held, 8 * MIB));
+        // One buffer as large as most of the carve-out is placed in it.
+        assert!(!refuses(YOGA, base, None, 0, 1536 * MIB));
+        let told = working_set(YOGA);
+        assert!(!refuses(YOGA, base, settled(told), told - MIB, MIB));
+        assert!(refuses(YOGA, base, settled(told), told, 2 * MIB));
+    }
+
+    /// Whatever the GPU has of its own, Linux's pages keep to the share: a
+    /// GPU whose carve-out is full is refused pages the heap needs.
+    #[test]
+    fn the_gpus_own_memory_never_lends_the_share_pages() {
+        let base = Base {
+            held: YOGA.held,
+            guest: 0,
+        };
+        let line = YOGA.limit - reserve(YOGA.limit);
+        // The carve-out taken as full from 1229 MiB held.
+        let guest = 1230 * MIB;
+        for own in [1536 * MIB, 0] {
+            let at = |held| ShareState { held, own, ..YOGA };
+            assert!(refuses(at(line), base, None, guest, 4 * MIB), "{own}");
+            assert!(refuses(at(YOGA.limit), base, None, 0, 1536 * MIB), "{own}");
+        }
+        let near = ShareState {
+            held: line - 5 * MIB,
+            ..YOGA
+        };
+        assert!(!refuses(near, base, None, guest, 4 * MIB));
+        assert!(refuses(near, base, None, guest, 5 * MIB));
     }
 
     #[test]
@@ -395,7 +502,11 @@ mod tests {
             held: 489 * MIB,
             guest: 0,
         };
-        let now = |held| ShareState { held, limit };
+        let now = |held| ShareState {
+            held,
+            limit,
+            own: 0,
+        };
         // The run that filled its GTT held 1045M, which a whole share
         // backs; at 1300M the growth passes it, with Linux's pages not yet
         // all taken.
@@ -442,7 +553,11 @@ mod tests {
                 held: opened,
                 guest: 0,
             };
-            let state = ShareState { held, limit };
+            let state = ShareState {
+                held,
+                limit,
+                own: 0,
+            };
             assert!(refuses(state, base, None, device, request));
             let own = device.min(held - opened + carve_out);
             let settled = Some(Settled { held, guest: own });
@@ -462,6 +577,7 @@ mod tests {
             Some(ShareState {
                 held: HELD.load(Ordering::Relaxed),
                 limit: LIMIT,
+                own: 0,
             })
         }
         let mut budget = Budget::new(state);
@@ -496,6 +612,7 @@ mod tests {
             Some(ShareState {
                 held: 900 * MIB,
                 limit: 2560 * MIB,
+                own: 0,
             })
         }
         let mut budget = Budget::new(state);
@@ -528,6 +645,7 @@ mod tests {
             Some(ShareState {
                 held: 1196 * MIB,
                 limit: 1414 * MIB,
+                own: 0,
             })
         }
         let now = state().unwrap();
@@ -571,6 +689,7 @@ mod tests {
             Some(ShareState {
                 held: 155 * MIB,
                 limit: 1414 * MIB,
+                own: 0,
             })
         }
         let mut budget = Budget::new(state);

@@ -137,7 +137,8 @@ fn run(tsc_hz: u64, pes: usize) -> ! {
                 if now.wrapping_sub(served) >= service_ticks {
                     served = now;
                     service::serve(false, false, &watch);
-                    // The translation pack's background preload, a
+                    // The translation pack's background preload, or the
+                    // records lookups ask for that no waiting PE read, a
                     // bounded step: here PE 0 leaves it to this core.
                     super::translations::background();
                     TURNS.fetch_add(1, Ordering::Relaxed);

@@ -173,6 +173,7 @@ impl AppleDevices {
             network,
             bluetooth,
             system_control,
+            consumer_control,
             trackpad,
             audio,
             microphone,
@@ -211,11 +212,16 @@ impl AppleDevices {
             .iter_mut()
             .find(|master| master.number == connector)
             .ok_or(refuse!("no USB controller on that connector"))?;
+        let input = if system_control {
+            Peripheral::with_system_control()
+        } else {
+            Peripheral::new()
+        };
         let attachments = Attachments {
-            input: if system_control {
-                Peripheral::with_system_control()
+            input: if consumer_control {
+                input.with_consumer_control()
             } else {
-                Peripheral::new()
+                input
             },
             #[cfg(any(feature = "trackpad", test))]
             trackpad: trackpad
@@ -586,6 +592,18 @@ impl AppleDevices {
             .system_sleep()
     }
 
+    /// Press and release a Consumer page key of the keyboard
+    /// ([`UsbCables::consumer_control`]).
+    pub fn consumer_tap(&mut self, usage: u16) -> Result<()> {
+        self.usb_masters
+            .iter_mut()
+            .find_map(|master| master.peripheral.as_mut())
+            .ok_or(refuse!("no input peripheral is attached"))?
+            .ports
+            .input
+            .consumer_tap(usage)
+    }
+
     /// The machine's power button went down or up. The SMC reports it to
     /// the AP as a HID button notification once the AP has enabled them;
     /// while the SoC sleeps a press is a wake source instead (`sleep`).
@@ -675,8 +693,17 @@ impl AppleDevices {
                     .map(|hub| hub.ports.touch_dropped)
                     .filter(|dropped| *dropped != 0)
                     .map_or_else(String::new, |dropped| format!(" touch_dropped={dropped}"));
+                // The volume and brightness keys: whether macOS read them.
+                let keys = master
+                    .peripheral
+                    .as_ref()
+                    .map(|hub| hub.ports.input.consumer_reports())
+                    .filter(|(queued, _)| *queued != 0)
+                    .map_or_else(String::new, |(queued, read)| {
+                        format!(" media_keys=[reports={queued} read={read}]")
+                    });
                 format!(
-                    "port={} attached={}{why}{host}{hub}{net}{touch}",
+                    "port={} attached={}{why}{host}{hub}{net}{touch}{keys}",
                     master.number,
                     master.attached || master.peripheral.is_some()
                 )

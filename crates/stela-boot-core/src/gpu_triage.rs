@@ -3,6 +3,15 @@
 //! driver are, and a bound on lines that repeat.
 use core::fmt;
 
+/// Whether a refused call's reason only says that a process asked for a GPU
+/// family or feature set this device rightly does not claim: the ending StelaGPU's bundle
+/// gives those (`report_unclaimed`). Each names its process and its caller,
+/// so on a Radeon 860M they alone filled the log's table of refusals within
+/// 23 minutes and hid refusals that broke a process.
+pub fn is_unclaimed_feature(reason: &str) -> bool {
+    reason.ends_with(": this device does not claim it")
+}
+
 /// Counts a keyed line's repeats and says which to print: the first, then
 /// each power of two, so a line that repeats every frame costs a log a few
 /// lines that still show how often it came. Keys are kept as hashes of
@@ -204,6 +213,23 @@ impl core::fmt::Display for PagesAtStop {
 mod tests {
     use super::*;
     use alloc::{format, string::String, vec::Vec};
+
+    #[test]
+    fn only_a_family_nobody_claimed_is_an_unclaimed_feature() {
+        assert!(is_unclaimed_feature(
+            "iconservicesagent[412] GPU family Apple8, asked by \
+             /System/Library/Frameworks/Metal.framework/Versions/A/Metal+0x9af8: \
+             status 0, gate fault 0: this device does not claim it"
+        ));
+        assert!(!is_unclaimed_feature(
+            "resource options 0x100000 in operation 531"
+        ));
+        // The bundle still writes that ending.
+        assert!(
+            include_str!("../../../guest/stela-gpu/bundle/Device.m")
+                .contains("{.reason = \"this device does not claim it\"}")
+        );
+    }
 
     #[test]
     fn a_repeated_line_prints_at_its_first_and_each_power_of_two() {

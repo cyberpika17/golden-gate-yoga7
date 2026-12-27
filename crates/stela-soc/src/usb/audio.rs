@@ -55,8 +55,12 @@ pub const CHANNELS: usize = 2;
 /// Stereo frames the ring holds: 200 ms.
 pub const RING_FRAMES: usize = RATE as usize / 5;
 /// Frames received since the owner last took any that make the function
-/// ask for a host service: 5 ms.
-const DUE_FRAMES: usize = RATE as usize / 200;
+/// ask for a host service: 20 ms. The turns of waiting PEs come sooner and
+/// take the frames before that; with every PE busy the request brings a turn
+/// in 2 ms instead of the 50 ms an unasked one takes. It stops guest code
+/// for the turn, so it is rarer than the sound's own packets, and well
+/// inside the 100 ms the host's output is kept ahead.
+const DUE_FRAMES: usize = RATE as usize / 50;
 
 const STREAM: u8 = 0x01;
 const CONTROL_INTERFACE: u16 = 0;

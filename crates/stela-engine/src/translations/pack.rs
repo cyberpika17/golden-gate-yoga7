@@ -2460,15 +2460,19 @@ impl<'a> DecodedRecord<'a> {
     }
 }
 
-/// Decoded pack records, least recently used first out, within a bound of
-/// their retained bytes.
+/// Decoded pack records, within a bound of their retained bytes: least
+/// recently used first out, those whose bytes are in memory before those
+/// read from the file ([`Self::evict`]).
 #[derive(Debug, Default)]
 struct DecodedCache {
-    /// Each record, its charge and its last use.
-    records: BTreeMap<Digest, (Arc<StoredRecord>, usize, u64)>,
-    /// Keys by last use.
-    uses: BTreeMap<u64, Digest>,
+    records: BTreeMap<Digest, Cached>,
+    /// Keys by last use: of the records read from the file, and of those
+    /// whose bytes are in memory.
+    file_uses: BTreeMap<u64, Digest>,
+    resident_uses: BTreeMap<u64, Digest>,
+    /// The bytes of both, and of those read from the file.
     bytes: usize,
+    file_bytes: usize,
     bound: usize,
     clock: u64,
     /// Every record decoded, while a machine still holds it with a page it
@@ -2480,8 +2484,24 @@ struct DecodedCache {
     held_sweep: usize,
 }
 
+/// One record of a [`DecodedCache`]: its charge, its last use, and whether
+/// it was read from the file.
+#[derive(Debug)]
+struct Cached {
+    record: Arc<StoredRecord>,
+    bytes: usize,
+    used: u64,
+    file: bool,
+}
+
 /// The fewest records [`DecodedCache::held`] sweeps at.
 const HELD_SWEEP: usize = 1024;
+
+/// The share of the decoded cache records whose bytes are in memory keep
+/// against those read from the file, one part in this many. Decoding one
+/// again takes 13 us, reading one from a card 2 to 20 ms (the Yoga 7,
+/// 2026-12-26); the share is for the few looked up over and over.
+const RESIDENT_CACHE_SHARE: usize = 4;
 
 impl DecodedCache {
     fn new(bound: usize) -> Self {
@@ -2491,15 +2511,25 @@ impl DecodedCache {
         }
     }
 
+    fn uses(&mut self, file: bool) -> &mut BTreeMap<u64, Digest> {
+        match file {
+            true => &mut self.file_uses,
+            false => &mut self.resident_uses,
+        }
+    }
+
     fn get(&mut self, key: &Digest) -> Option<Arc<StoredRecord>> {
-        let Some((record, _, used)) = self.records.get_mut(key) else {
+        let Some(cached) = self.records.get_mut(key) else {
             return self.held.get(key)?.upgrade();
         };
         self.clock += 1;
-        self.uses.remove(used);
-        *used = self.clock;
-        self.uses.insert(self.clock, *key);
-        Some(Arc::clone(record))
+        let (record, file) = (Arc::clone(&cached.record), cached.file);
+        let used = core::mem::replace(&mut cached.used, self.clock);
+        let clock = self.clock;
+        let uses = self.uses(file);
+        uses.remove(&used);
+        uses.insert(clock, *key);
+        Some(record)
     }
 
     /// Note that `record` was handed out, for [`Self::get`] to find while
@@ -2512,29 +2542,74 @@ impl DecodedCache {
         self.held.insert(record.key, Arc::downgrade(record));
     }
 
-    /// Keep `record`, letting the least recently used go until it fits:
-    /// those go back to the caller, to drop outside the store's lock.
+    /// Keep `record`, decoded from bytes in memory, letting others go until
+    /// it fits: those go back to the caller, to drop outside the store's
+    /// lock.
     fn insert(&mut self, record: &Arc<StoredRecord>, bytes: usize) -> Vec<Arc<StoredRecord>> {
+        self.keep(record, bytes, false)
+    }
+
+    /// [`Self::insert`] of a record read from the file.
+    fn insert_read(&mut self, record: &Arc<StoredRecord>, bytes: usize) -> Vec<Arc<StoredRecord>> {
+        self.keep(record, bytes, true)
+    }
+
+    fn keep(
+        &mut self,
+        record: &Arc<StoredRecord>,
+        bytes: usize,
+        file: bool,
+    ) -> Vec<Arc<StoredRecord>> {
         let mut evicted = Vec::new();
         self.hold(record);
         if bytes > self.bound / 8 || self.records.contains_key(&record.key) {
             return evicted;
         }
         while self.bytes + bytes > self.bound {
-            let Some((_, key)) = self.uses.pop_first() else {
-                break;
-            };
-            if let Some((old, charge, _)) = self.records.remove(&key) {
-                self.bytes -= charge;
-                evicted.push(old);
+            match self.evict() {
+                Some(old) => evicted.push(old),
+                None => break,
             }
         }
         self.clock += 1;
-        self.records
-            .insert(record.key, (Arc::clone(record), bytes, self.clock));
-        self.uses.insert(self.clock, record.key);
+        self.records.insert(
+            record.key,
+            Cached {
+                record: Arc::clone(record),
+                bytes,
+                used: self.clock,
+                file,
+            },
+        );
+        let clock = self.clock;
+        self.uses(file).insert(clock, record.key);
         self.bytes += bytes;
+        if file {
+            self.file_bytes += bytes;
+        }
         evicted
+    }
+
+    /// Let one record go: the least recently used of those whose bytes are
+    /// in memory while they take more than their share
+    /// ([`RESIDENT_CACHE_SHARE`]), else of all.
+    fn evict(&mut self) -> Option<Arc<StoredRecord>> {
+        let resident = self.bytes - self.file_bytes;
+        let file = match (
+            self.file_uses.first_key_value(),
+            self.resident_uses.first_key_value(),
+        ) {
+            (Some(_), Some(_)) if resident > self.bound / RESIDENT_CACHE_SHARE => false,
+            (Some((file, _)), Some((resident, _))) => file < resident,
+            (file, _) => file.is_some(),
+        };
+        let (_, key) = self.uses(file).pop_first()?;
+        let old = self.records.remove(&key)?;
+        self.bytes -= old.bytes;
+        if file {
+            self.file_bytes -= old.bytes;
+        }
+        Some(old.record)
     }
 
     /// Let records go until the cache fits `bound`.
@@ -2542,12 +2617,9 @@ impl DecodedCache {
         self.bound = bound;
         let mut evicted = Vec::new();
         while self.bytes > bound {
-            let Some((_, key)) = self.uses.pop_first() else {
-                break;
-            };
-            if let Some((old, charge, _)) = self.records.remove(&key) {
-                self.bytes -= charge;
-                evicted.push(old);
+            match self.evict() {
+                Some(old) => evicted.push(old),
+                None => break,
             }
         }
         evicted
@@ -2852,10 +2924,12 @@ impl<'a> Store<'a> {
     }
 
     /// Whether the decoded cache has room for records read ahead of a
-    /// lookup: what it holds is under half its bound, which the heap's
-    /// governor sets.
+    /// lookup: the records read from the file take under half its bound,
+    /// which the heap's governor sets. Those whose bytes are in memory do not
+    /// count, as they give way: they alone fill the cache past half for good
+    /// before a reader is ever idle, and no boot of the Yoga 7 read ahead.
     pub fn ahead_room(&self) -> bool {
-        self.decoded.bytes * 2 < self.decoded.bound
+        self.decoded.file_bytes * 2 < self.decoded.bound
     }
 
     /// The bytes kept in memory for the records left in the file: the
@@ -2921,7 +2995,8 @@ impl<'a> Store<'a> {
                 self.counters.read += 1;
                 self.counters.read_bytes += bytes;
                 self.looked_up(key, true, true);
-                self.decoded.insert(&decoded.record, decoded.retained_bytes)
+                self.decoded
+                    .insert_read(&decoded.record, decoded.retained_bytes)
             }
             Some(Err(DecodeError::Invalid)) | Some(Ok(_)) => {
                 self.looked_up(key, true, false);
@@ -4526,6 +4601,103 @@ mod tests {
         let mut read = [None; MAX_SEGMENTS];
         read[0] = Some(&damaged[..1]);
         assert!(store.read_stored(&wanted, &read).is_none());
+    }
+
+    /// The records whose bytes are in memory fill the decoded cache first, as
+    /// a boot's do; they leave the reader its room, and give way to what it
+    /// reads down to their share.
+    #[test]
+    fn records_in_memory_do_not_take_the_room_of_those_read_from_the_file() {
+        let translator = translator_id();
+        let keys: Vec<Digest> = (0..128u32).map(|n| Digest::of(&n.to_le_bytes())).collect();
+        let layout = |keys: &[Digest]| {
+            let records = keys
+                .iter()
+                .map(|&key| (key, Piece::New(Record::new(translator, key).encode())))
+                .collect();
+            Layout::new(&translator, records).to_vec()
+        };
+        let (on_disk, in_memory) = keys.split_at(64);
+        let bytes = [layout(on_disk), layout(in_memory)];
+        let prefix = prefix_bytes(&bytes[0], &translator).unwrap();
+        let disk = Pack::index_only(&bytes[0][..prefix], &translator).unwrap();
+        let whole = Pack::parse(&bytes[1], &translator).unwrap();
+        let mut store = Store::over(translator, alloc::vec![disk, whole]);
+        // As decoded, not as a new record is made.
+        let one = store.record(&in_memory[0]).unwrap().retained_bytes();
+        const FIT: usize = 32;
+        drop(store.set_bounds(Bounds {
+            decoded: FIT * one,
+            ..Bounds::default()
+        }));
+        let check = |store: &Store| {
+            let cache = &store.decoded;
+            let bytes = |file: bool| {
+                let of = cache.records.values().filter(|cached| cached.file == file);
+                of.map(|cached| cached.bytes).sum::<usize>()
+            };
+            assert_eq!(cache.file_bytes, bytes(true));
+            assert_eq!(cache.bytes, bytes(true) + bytes(false));
+            assert!(cache.bytes <= cache.bound);
+            assert_eq!(
+                cache.records.len(),
+                cache.file_uses.len() + cache.resident_uses.len()
+            );
+        };
+        for key in in_memory {
+            assert!(store.record(key).is_some());
+        }
+        check(&store);
+        assert_eq!(store.decoded.bytes, FIT * one);
+        assert!(store.ahead_room(), "nothing was read from the file yet");
+
+        // Read ahead goes on until what it read takes half the cache.
+        let read = |store: &mut Store, wanted: Wanted| {
+            let pieces = read_pieces(&wanted, &bytes[..1]);
+            let stored = store.read_stored(&wanted, &pieces).unwrap();
+            let mut scratch = DecodeScratch::default();
+            let decoded = DecodedRecord::decode(stored, &translator, &wanted.key, &mut scratch);
+            drop(store.finish_read(&wanted.key, wanted.bytes(), Some(&decoded)));
+            wanted.key
+        };
+        let mut ahead = Vec::new();
+        while store.ahead_room() {
+            let wanted = store.take_ahead().expect("records left in the file");
+            ahead.push(read(&mut store, wanted));
+            check(&store);
+        }
+        assert_eq!(ahead.len(), FIT / 2);
+        // Those read are all still there, none of them asked for again.
+        for key in &ahead {
+            assert!(store.record(key).is_some());
+        }
+        assert_eq!(store.counters.awaited, 0);
+
+        // What lookups ask for past it leaves the records in memory their
+        // share, and one looked up over and over stays decoded.
+        for key in on_disk {
+            if !ahead.contains(key) {
+                assert!(store.record(key).is_none());
+                let wanted = store.take_wanted().unwrap();
+                read(&mut store, wanted);
+                assert!(store.record(&in_memory[63]).is_some());
+                check(&store);
+            }
+        }
+        assert_eq!(store.counters.decoded, 64);
+        assert!(!store.ahead_room());
+        // A smaller bound lets them go in the same order.
+        drop(store.set_bounds(Bounds {
+            decoded: FIT / 4 * one,
+            ..Bounds::default()
+        }));
+        check(&store);
+        assert_eq!(store.decoded.bytes, FIT / 4 * one);
+        drop(store.set_bounds(Bounds {
+            decoded: 0,
+            ..Bounds::default()
+        }));
+        assert_eq!((store.decoded.bytes, store.decoded.file_bytes), (0, 0));
     }
 
     #[test]

@@ -80,7 +80,7 @@ fn descriptors_describe_a_composite_keyboard_and_pointer() {
     let config = control(&mut p, setup(0x80, GET_DESCRIPTOR, 0x200, 0, 9), &[]).unwrap();
     assert_eq!(config[..5], [9, CONFIGURATION, 84, 0, 3]);
     let full = control(&mut p, setup(0x80, GET_DESCRIPTOR, 0x200, 0, 255), &[]).unwrap();
-    assert_eq!(full, configuration_descriptor(false));
+    assert_eq!(full, configuration_descriptor(false, false));
     // The HID descriptors name each report descriptor's length.
     for (n, report) in [
         &KEYBOARD_REPORT_DESCRIPTOR[..],
@@ -129,7 +129,7 @@ fn a_system_control_interface_is_opt_in_and_sends_sleep_as_a_press_and_release()
     let full = control(&mut p, setup(0x80, GET_DESCRIPTOR, 0x200, 0, 255), &[]).unwrap();
     assert_eq!(full[..5], [9, CONFIGURATION, 109, 0, 4]);
     // The keyboard and pointers are described as on the default device.
-    assert_eq!(full[9..84], configuration_descriptor(false)[9..]);
+    assert_eq!(full[9..84], configuration_descriptor(false, false)[9..]);
     assert_eq!(full[84..93], [9, 4, 3, 0, 1, 3, 0, 0, 0]);
     assert_eq!(
         full[93..102],
@@ -165,6 +165,181 @@ fn a_system_control_interface_is_opt_in_and_sends_sleep_as_a_press_and_release()
     .unwrap();
     assert_eq!(p.packet(0x81, Token::In, &mut packet), Ok(Reply::Ack(8)));
     assert_eq!(packet[2], 0x04);
+}
+
+/// The next report on `endpoint`, `None` when it has none.
+fn next(p: &mut Peripheral, endpoint: u8) -> Option<Vec<u8>> {
+    let mut packet = [0; 8];
+    match p.packet(endpoint, Token::In, &mut packet).unwrap() {
+        Reply::Ack(n) => Some(packet[..n].to_vec()),
+        _ => None,
+    }
+}
+
+fn key(p: &mut Peripheral, usage: u8, pressed: bool) {
+    p.input(Input::Key { usage, pressed }).unwrap();
+}
+
+#[test]
+fn a_consumer_control_interface_is_opt_in_and_numbered_after_the_others() {
+    for system in [false, true] {
+        let without = || {
+            if system {
+                Peripheral::with_system_control()
+            } else {
+                Peripheral::new()
+            }
+        };
+        let number = 3 + u16::from(system);
+        let mut plain = without();
+        enumerate(&mut plain);
+        let descriptor = setup(0x81, GET_DESCRIPTOR, 0x2200, number, 255);
+        assert!(control(&mut plain, descriptor, &[]).is_err());
+        assert_eq!(plain.packet(0x85, Token::In, &mut [0; 8]), Ok(Reply::Stall));
+        assert!(plain.consumer_tap(0x6f).is_err());
+
+        let mut p = without().with_consumer_control();
+        enumerate(&mut p);
+        let full = control(&mut p, setup(0x80, GET_DESCRIPTOR, 0x200, 0, 255), &[]).unwrap();
+        let before = configuration_descriptor(system, false);
+        assert_eq!(
+            full[..5],
+            [
+                9,
+                CONFIGURATION,
+                before.len() as u8 + 25,
+                0,
+                4 + system as u8
+            ]
+        );
+        assert_eq!(full.len(), before.len() + 25);
+        // Every other interface is described as without it.
+        assert_eq!(full[9..before.len()], before[9..]);
+        let own = &full[before.len()..];
+        assert_eq!(own[..9], [9, 4, number as u8, 0, 1, 3, 0, 0, 0]);
+        assert_eq!(own[9..18], hid_descriptor(CONSUMER_REPORT_DESCRIPTOR.len()));
+        assert_eq!(own[18..], [7, 5, 0x85, 3, 1, 0, 1]);
+        // Interface numbers have no gap.
+        for n in 0..usize::from(full[4]) {
+            assert_eq!(usize::from(full[9 + n * INTERFACE_BYTES + 2]), n);
+        }
+        // Its requests answer at that number and at none past it.
+        let mut ask = |kind, request, value, index| {
+            control(&mut p, setup(kind, request, value, index, 255), &[])
+        };
+        assert_eq!(
+            ask(0x81, GET_DESCRIPTOR, 0x2200, number).unwrap(),
+            CONSUMER_REPORT_DESCRIPTOR
+        );
+        assert_eq!(
+            ask(0x81, GET_DESCRIPTOR, 0x2100, number).unwrap(),
+            own[9..18]
+        );
+        assert_eq!(ask(0xa1, GET_REPORT, 0x100, number).unwrap(), [0]);
+        assert_eq!(ask(0x81, GET_INTERFACE, 0, number).unwrap(), [0]);
+        assert!(ask(0xa1, GET_PROTOCOL, 0, number).is_err());
+        assert!(ask(0x81, GET_DESCRIPTOR, 0x2200, number + 1).is_err());
+        assert!(ask(0xa1, GET_REPORT, 0x100, number + 1).is_err());
+        control(&mut p, setup(0x21, SET_IDLE, 0, number, 0), &[]).unwrap();
+        if system {
+            // System Control keeps its number, endpoint and report.
+            let report = control(&mut p, setup(0x81, GET_DESCRIPTOR, 0x2200, 3, 255), &[]);
+            assert_eq!(report.unwrap(), SYSTEM_REPORT_DESCRIPTOR);
+            p.system_sleep().unwrap();
+            assert_eq!(next(&mut p, 0x84), Some(vec![SYSTEM_SLEEP]));
+            assert_eq!(next(&mut p, 0x85), None);
+        }
+    }
+    // The descriptor's usages are the report's bits in order; next and
+    // previous track among them keep macOS from taking it for a headset.
+    let usages: Vec<u8> = CONSUMER_REPORT_DESCRIPTOR[14..30]
+        .chunks(2)
+        .map(|item| {
+            assert_eq!(item[0], 0x09);
+            item[1]
+        })
+        .collect();
+    assert_eq!(usages, CONSUMER_USAGES);
+    assert!(usages.contains(&0xb5) && usages.contains(&0xb6));
+}
+
+#[test]
+fn volume_keys_go_through_consumer_control_alone() {
+    let mut p = Peripheral::new().with_consumer_control();
+    enumerate(&mut p);
+    for (usage, bit) in [(0x80, 1), (0x81, 2)] {
+        key(&mut p, usage, true);
+        // A press that changes nothing sends nothing.
+        key(&mut p, usage, true);
+        assert_eq!(p.ready_at(0x85), Some(0));
+        // Held, for macOS to repeat, and readable with GET_REPORT.
+        assert_eq!(next(&mut p, 0x85), Some(vec![bit]));
+        assert_eq!(next(&mut p, 0x85), None);
+        let now = control(&mut p, setup(0xa1, GET_REPORT, 0x100, 3, 1), &[]);
+        assert_eq!(now.unwrap(), [bit]);
+        key(&mut p, usage, false);
+        assert_eq!(next(&mut p, 0x85), Some(vec![0]));
+    }
+    // Mute is released at once, however long the key is held.
+    key(&mut p, 0x7f, true);
+    assert_eq!(next(&mut p, 0x85), Some(vec![4]));
+    assert_eq!(next(&mut p, 0x85), Some(vec![0]));
+    key(&mut p, 0x7f, false);
+    assert_eq!(next(&mut p, 0x85), None);
+    // The keyboard report never carried any of them.
+    assert_eq!(next(&mut p, 0x81), None);
+    // A letter and a mute beside a held volume key release neither.
+    key(&mut p, 0x80, true);
+    key(&mut p, 0x04, true);
+    key(&mut p, 0x7f, true);
+    key(&mut p, 0x04, false);
+    for report in [1, 5, 1] {
+        assert_eq!(next(&mut p, 0x85), Some(vec![report]));
+    }
+    assert_eq!(next(&mut p, 0x85), None);
+    assert_eq!(next(&mut p, 0x81).unwrap()[2], 0x04);
+    assert_eq!(next(&mut p, 0x81), Some(vec![0; 8]));
+
+    // Without the interface they stay keyboard usages.
+    let mut plain = Peripheral::new();
+    enumerate(&mut plain);
+    for usage in [0x7f, 0x80, 0x81] {
+        key(&mut plain, usage, true);
+        assert_eq!(next(&mut plain, 0x81).unwrap()[2], usage);
+        key(&mut plain, usage, false);
+        assert_eq!(next(&mut plain, 0x81), Some(vec![0; 8]));
+    }
+}
+
+#[test]
+fn a_consumer_tap_is_a_press_and_a_release_and_leaves_no_key_held() {
+    let mut p = Peripheral::new().with_consumer_control();
+    // Unconfigured, a tap reaches nothing.
+    p.consumer_tap(0x6f).unwrap();
+    enumerate(&mut p);
+    assert_eq!(next(&mut p, 0x85), None);
+    assert_eq!(p.consumer_reports(), (0, 0));
+    for (usage, bit) in [(0x6f, 8), (0x70, 16)] {
+        p.consumer_tap(usage).unwrap();
+        assert_eq!(next(&mut p, 0x85), Some(vec![bit]));
+        assert_eq!(next(&mut p, 0x85), Some(vec![0]));
+        assert_eq!(next(&mut p, 0x85), None);
+    }
+    assert!(p.consumer_tap(0x6e).is_err());
+    assert_eq!(p.consumer_reports(), (4, 4));
+    // More taps than the queue holds still end released.
+    for _ in 0..QUEUE {
+        p.consumer_tap(0x70).unwrap();
+    }
+    let mut last = None;
+    while let Some(report) = next(&mut p, 0x85) {
+        last = Some(report);
+    }
+    assert_eq!(last, Some(vec![0]));
+    // A reset drops what was queued.
+    p.consumer_tap(0x6f).unwrap();
+    enumerate(&mut p);
+    assert_eq!(next(&mut p, 0x85), None);
 }
 
 #[test]

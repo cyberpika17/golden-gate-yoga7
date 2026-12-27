@@ -278,6 +278,14 @@ pub mod query {
         Some(text)
     }
 
+    /// The compute units that work, `cu_active_number`, the 32-bit field at
+    /// byte 48 of `struct drm_amdgpu_info_device`.
+    pub fn compute_units(control: Control) -> Option<u32> {
+        get::<7>(control, DEV_INFO)
+            .map(|words| words[6] as u32)
+            .filter(|&units| units != 0)
+    }
+
     /// The device's family (`AMDGPU_FAMILY_*`), the fifth 32-bit field of
     /// `struct drm_amdgpu_info_device` after the device ID and revisions.
     pub fn family(control: Control) -> Option<u32> {
@@ -308,6 +316,46 @@ pub mod query {
             heaps[0]
         };
         (bytes != 0).then_some(bytes)
+    }
+
+    /// `AMDGPU_INFO_SENSOR`, answering 32 bits for the `AMDGPU_INFO_SENSOR_*`
+    /// asked.
+    const SENSOR: u32 = 0x1d;
+    /// `AMDGPU_INFO_SENSOR_*`, each with the name and unit the log gives it,
+    /// and what divides the driver's answer: the graphics and memory clocks
+    /// in MHz, the graphics load in percent, the average power in watts (an
+    /// integrated GPU's is the whole processor's) and the temperature in
+    /// thousandths of a degree Celsius.
+    const SENSORS: [(u32, &str, u32, &str); 5] = [
+        (1, "graphics", 1, "MHz"),
+        (2, "memory", 1, "MHz"),
+        (4, "load", 1, "%"),
+        (5, "power", 1, "W"),
+        (3, "temp", 1000, "C"),
+    ];
+
+    /// The GPU's clocks, load, power and temperature now, for `--profile`:
+    /// a GPU busy at a low clock is short of power, not of shaders. amdgpu
+    /// asks the power firmware's metrics and changes nothing. A sensor it
+    /// refuses reads `unread`; `None` when it refuses all of them.
+    pub fn sensors(control: Control) -> Option<alloc::string::String> {
+        use alloc::format;
+        let mut text = alloc::string::String::new();
+        let mut any = false;
+        for (kind, name, divisor, unit) in SENSORS {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            // The driver writes the answer's first four bytes only.
+            match get_with::<1>(control, SENSOR, [kind, 0, 0, 0]) {
+                Some([answer]) => {
+                    any = true;
+                    text.push_str(&format!("{name}={}{unit}", answer as u32 / divisor));
+                }
+                None => text.push_str(&format!("{name}=unread")),
+            }
+        }
+        any.then_some(text)
     }
 
     /// `DRM_IOCTL_AMDGPU_CTX`: `DRM_IOWR(DRM_COMMAND_BASE + 0x02, union
@@ -634,6 +682,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_compute_units_are_the_drivers_active_ones() {
+        let asked = |units: u64| {
+            query::compute_units(&mut |request: u32, argument: *mut c_void| {
+                assert_eq!(request, 0x4020_6445);
+                // SAFETY: the query passes its own record and answer buffer.
+                let record = unsafe { &*argument.cast::<[u64; 4]>() };
+                assert_eq!(record[1], 0x16 << 32 | 56, "DEV_INFO, seven words");
+                // SAFETY: as above; the buffer holds those words. The upper
+                // half of the last is the next field, `cu_ao_mask`.
+                unsafe { (record[0] as *mut u64).add(6).write(0xff << 32 | units) };
+                0
+            })
+        };
+        assert_eq!(asked(8), Some(8));
+        assert_eq!(asked(0), None);
+        assert_eq!(query::compute_units(&mut |_, _| -22), None);
+    }
+
     /// The summary names the family, graphics version, each firmware the
     /// driver reports running (none it answers zero for) and the memory,
     /// as a Granite Ridge iGPU answers them.
@@ -687,5 +754,40 @@ mod tests {
         );
         let mut refuse = |_: u32, _: *mut c_void| -22;
         assert_eq!(query::describe(&mut refuse), None);
+    }
+
+    /// The profile's sensor line: each `AMDGPU_INFO_SENSOR` query's kind and
+    /// size, only the 32 bits the driver answers, and a refusal told apart
+    /// from a zero.
+    #[test]
+    fn sensors_are_named_with_their_units_and_refusals() {
+        let mut asked = alloc::vec::Vec::new();
+        let mut answer = |request: u32, argument: *mut c_void| {
+            // SAFETY: the query passes its own `struct drm_amdgpu_info`.
+            let record = unsafe { &*argument.cast::<(u64, [u32; 6])>() };
+            let [size, query, kind, ..] = record.1;
+            asked.push((request, size, query, kind));
+            let value = match kind {
+                1 => 2900_u32,
+                2 => 1000,
+                3 => 71_500,
+                4 => 0,
+                _ => return -22,
+            };
+            // SAFETY: the answer buffer holds `size` bytes, eight; the
+            // driver writes four.
+            unsafe { (record.0 as *mut u32).write(value) };
+            0
+        };
+        assert_eq!(
+            query::sensors(&mut answer).as_deref(),
+            Some("graphics=2900MHz memory=1000MHz load=0% power=unread temp=71C")
+        );
+        assert_eq!(
+            asked,
+            [1, 2, 4, 5, 3].map(|kind| (0x4020_6445, 8, 0x1d, kind))
+        );
+        let mut refuse = |_: u32, _: *mut c_void| -2;
+        assert_eq!(query::sensors(&mut refuse), None);
     }
 }

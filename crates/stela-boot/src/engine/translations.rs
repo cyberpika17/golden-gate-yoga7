@@ -21,7 +21,7 @@
 //! leaves the boot running without a store, or without writing it.
 //!
 //! A pack read on demand is preloaded in the background (`--pack-preload`,
-//! on unless `off`): the loader sets aside the memory the pack's budget
+//! only with `on`): the loader sets aside the memory the pack's budget
 //! leaves for the records its segments hold only in the file
 //! (`host_memory::bulk_bound`), and once the guest runs the reader fills it
 //! in large sequential reads ([`BULK_CHUNK`]) on idle time, the records the
@@ -59,7 +59,9 @@ use stela_formats::journal::{self, Commit, DATA_START, SLOT_BYTES};
 use stela_formats::payload::pieces::Extent;
 use stela_runtime::pc::fat32;
 use stela_runtime::pc::gpt::Guid;
-use stela_runtime::translation_bulk::{self, Asked, Bulk, BulkReader, FileRead, Planned, Span};
+use stela_runtime::translation_bulk::{
+    self, Asked, Bulk, BulkReader, FileRead, MAX_FLIGHTS, MergeReads, Planned, Span,
+};
 use stela_runtime::translation_store;
 use uefi::{
     CString16, boot,
@@ -1314,6 +1316,7 @@ fn count_lookup(looked: &Looked, preload: bool) {
             }
         }
         Looked::Awaited => {
+            ASKED_AT.store(super::host::fresh_counter(), Ordering::Relaxed);
             COSTS.asked[after].fetch_add(1, Ordering::Relaxed);
         }
         Looked::Absent => {}
@@ -1902,7 +1905,7 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
         writer: Writer::new(file, super::host::COUNTER_HZ),
         extents: None,
         queued: Queued::default(),
-        reads: WriterReads::default(),
+        reads: MergeReads::default(),
         steps: 0,
         longest: 0,
     };
@@ -2136,7 +2139,7 @@ struct PackWriter {
     writer: Writer<'static>,
     extents: Option<Vec<Extent>>,
     queued: Queued,
-    reads: WriterReads,
+    reads: MergeReads,
     steps: u64,
     longest: u64,
 }
@@ -2328,8 +2331,16 @@ pub fn step() {
                     execution.advance(&mut target, writer::PIECE_BYTES)
                 })
             },
-            &mut |asked| {
-                lend_staged_partition(|device| reads.step(device, extents, asked));
+            &mut |wanted| {
+                let asked = translation_bulk::asked_lately(
+                    super::host::fresh_counter(),
+                    ASKED_AT.load(Ordering::Relaxed),
+                    super::host::COUNTER_HZ,
+                );
+                let held = preload_memory().map(|background| &background.bulk);
+                lend_staged_partition(|device| {
+                    reads.step(device, extents, held, asked, wanted);
+                });
             },
         );
         match stepped {
@@ -2344,8 +2355,6 @@ pub fn step() {
     });
 }
 
-/// The most records being read at once, whatever the disk's depth.
-const MAX_FLIGHTS: usize = 16;
 /// The most read records a step decodes: a decode takes tens of
 /// microseconds, so a step stays far from a PE's exit bound.
 const DECODES_PER_STEP: usize = 8;
@@ -2416,6 +2425,14 @@ struct Reader {
 }
 
 static READER: Held<Reader> = Held::new();
+/// When a lookup last asked for a record left in the file, 0 for never, and
+/// when a processor last stepped the reader, on the host's counter: merges
+/// leave a disk that serves one command at a time to the records while
+/// lookups ask ([`translation_bulk::merge_reads`]), and a processor with
+/// guest code to run steps a reader nobody steps
+/// ([`translation_bulk::reader_due`]).
+static ASKED_AT: AtomicU64 = AtomicU64::new(0);
+static READER_STEPPED: AtomicU64 = AtomicU64::new(0);
 
 /// The most records waiting for the preload's reads: past it a record is
 /// read on its own.
@@ -2435,6 +2452,7 @@ fn read_step() {
         return;
     }
     READER.try_with(|reader| {
+        READER_STEPPED.store(super::host::fresh_counter(), Ordering::Relaxed);
         if reader.extents.is_none() {
             reader.extents = WRITER.try_with(|held| held.extents.clone()).flatten();
         }
@@ -2476,9 +2494,17 @@ fn read_step() {
 /// A bounded step of the reader from a processor that is not a PE whose
 /// guest waits: the host core (`--host-core on`), or PE 0 between slices
 /// at EL0 where it holds no kernel lock, so the background preload goes on
-/// while every PE runs guest code.
+/// while every PE runs guest code, and without one the records lookups ask
+/// for are read when no waiting PE stepped the reader
+/// ([`translation_bulk::reader_due`]).
 pub(super) fn background() {
-    if READER.try_with(|reader| reader.bulk.is_some()) == Some(true) {
+    let due = translation_bulk::reader_due(
+        super::host::fresh_counter(),
+        ASKED_AT.load(Ordering::Relaxed),
+        READER_STEPPED.load(Ordering::Relaxed),
+        super::host::COUNTER_HZ,
+    );
+    if due || READER.try_with(|reader| reader.bulk.is_some()) == Some(true) {
         read_step();
     }
 }
@@ -2518,8 +2544,9 @@ impl Reader {
     /// that can end within [`QUEUE_MICROS`]), with the records laid out
     /// after each queued to follow; else those,
     /// the most used ahead on a disk that does not seek, and on one that
-    /// does the next in the order the file holds them.
-    fn take(&mut self) -> Option<pack::Wanted> {
+    /// does the next in the order the file holds them. Without `ahead`, only
+    /// what lookups asked.
+    fn take(&mut self, ahead: bool) -> Option<pack::Wanted> {
         if let Some(wanted) = self.retry.pop_front() {
             return Some(wanted);
         }
@@ -2553,7 +2580,7 @@ impl Reader {
                 return Some(wanted);
             }
         }
-        if preloading {
+        if preloading || !ahead {
             return None;
         }
         while let Some((segment, index)) = self.launch.pop_front() {
@@ -2617,9 +2644,12 @@ impl Reader {
             true => translation_bulk::RECORD_READS,
             false => device.depth().clamp(1, MAX_FLIGHTS),
         };
+        // Reads ahead leave a disk that serves one command at a time to the
+        // records lookups ask for next.
+        let ahead = translation_bulk::ahead_reads(device);
         let mut started = false;
         while self.flights.len() < depth && device.room() && self.ready.len() < DECODES_PER_STEP {
-            let Some(wanted) = self.take() else {
+            let Some(wanted) = self.take(self.flights.len() < ahead) else {
                 break;
             };
             if let Some(reader) = self.bulk.as_ref() {
@@ -2817,58 +2847,6 @@ impl Reader {
     }
 }
 
-/// The reads of the pack file the writer's merges ask for
-/// ([`pack::FileReads`]), on the staged partition: those in flight by id.
-#[derive(Default)]
-struct WriterReads {
-    flights: Vec<(u64, FileRead)>,
-}
-
-impl WriterReads {
-    /// Take the reads that ended and start those asked while the disk has
-    /// room, never waiting for it.
-    fn step(
-        &mut self,
-        device: &mut dyn BlockDevice,
-        extents: &[Extent],
-        reads: &mut pack::FileReads,
-    ) {
-        let mut at = 0;
-        while at < self.flights.len() {
-            if self.flights[at].1.poll(device) {
-                let (id, read) = self.flights.swap_remove(at);
-                reads.finish(id, read.bytes().map(<[u8]>::to_vec));
-            } else {
-                at += 1;
-            }
-        }
-        let depth = device.depth().clamp(1, MAX_FLIGHTS);
-        let mut started = false;
-        while self.flights.len() < depth && device.room() {
-            let Some((id, offset, bytes)) = reads.take_asked() else {
-                break;
-            };
-            // What the background preload holds is copied, never read.
-            if let Some(held) =
-                preload_memory().and_then(|background| background.bulk.bytes(offset, bytes))
-            {
-                reads.finish(id, Some(held.to_vec()));
-                continue;
-            }
-            match FileRead::start(device, extents, offset, bytes) {
-                Some(read) => {
-                    started = true;
-                    self.flights.push((id, read));
-                }
-                None => reads.finish(id, None),
-            }
-        }
-        if started {
-            device.commit();
-        }
-    }
-}
-
 /// Report the reader: the records left in the file it read, the time a
 /// record took (mean and longest) and all took (`waited_ms`, behind the
 /// install medium's read-ahead on the same USB among them: the sum of each
@@ -2965,8 +2943,8 @@ pub fn write() {
         let stats = held.writer.stats();
         output::arguments(format_args!(
             "TRANSLATIONS writer steps={} longest_us={} segments={} records={} bytes={} \
-             pressed={} held={} pairs={} merges={} sheds={} resident_peak={}M released={} \
-             merge_reads={} merge_read_mb={} abandoned={}\n",
+             pressed={} held={} pairs={} merges={} sheds={} heap_sheds={} \
+             resident_peak={}M released={} merge_reads={} merge_read_mb={} abandoned={}\n",
             held.steps,
             held.longest * 1_000_000 / super::host::COUNTER_HZ,
             stats.deltas,
@@ -2977,6 +2955,7 @@ pub fn write() {
             stats.pairs,
             stats.merges,
             stats.sheds,
+            stats.heap_sheds,
             stats.resident_peak >> 20,
             held.writer.shedding().1,
             stats.file_reads,

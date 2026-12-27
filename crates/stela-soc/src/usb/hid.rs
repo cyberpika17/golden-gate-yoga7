@@ -36,6 +36,14 @@
 //! 82h and System Wake Up 83h, one bit each), for a host's request that the
 //! guest sleep; the first three are unchanged.
 //!
+//! A device given [`Peripheral::with_consumer_control`] has one more
+//! interface after those, a report-protocol Consumer Control collection
+//! (HID Usage Tables 1.4 section 15), which volume, mute and display
+//! brightness go through as they do on an ordinary USB keyboard, and as
+//! macOS's own synthetic keyboard sends them (Apple's IOHIDFamily,
+//! `IOHIDKeyboardEventDevice.cpp`). Without it volume and mute stay the
+//! boot keyboard's Keyboard page usages 7Fh to 81h.
+//!
 //! Each input change queues one report. Queues are bounded; when one is
 //! full the newest report replaces its last entry, so the final state
 //! always reaches the host. The device reports changes alone: it never
@@ -66,23 +74,37 @@ const KEYBOARD_ENDPOINT: u8 = 0x81;
 const POINTER_ENDPOINT: u8 = 0x82;
 const MOUSE_ENDPOINT: u8 = 0x83;
 const SYSTEM_ENDPOINT: u8 = 0x84;
+const CONSUMER_ENDPOINT: u8 = 0x85;
 const KEYBOARD_REPORT: usize = 8;
 const POINTER_REPORT: usize = 7;
 const MOUSE_REPORT: usize = 5;
 const SYSTEM_REPORT: usize = 1;
+const CONSUMER_REPORT: usize = 1;
 /// The boot mouse report: buttons, X and Y (HID 1.11 B.2).
 const BOOT_MOUSE_REPORT: usize = 3;
 /// The keyboard and pointers.
 const INTERFACES: usize = 3;
-/// With the System Control interface.
-const MAX_INTERFACES: usize = 4;
+/// With the System Control and Consumer Control interfaces.
+const MAX_INTERFACES: usize = 5;
 const KEYBOARD: usize = 0;
 const POINTER: usize = 1;
 const MOUSE: usize = 2;
 const SYSTEM: usize = 3;
+/// Its place in [`Peripheral::interfaces`]; the guest numbers it 3 on a
+/// device without System Control ([`Peripheral::place`]).
+const CONSUMER: usize = 4;
 /// System Sleep's bit in the System Control report, whose usages start at
 /// System Power Down (81h).
 const SYSTEM_SLEEP: u8 = 1 << 1;
+/// The Consumer page usages the Consumer Control interface reports, by
+/// their bit: Volume Increment, Volume Decrement, Mute, Display Brightness
+/// Increment and Decrement, Play/Pause, Scan Next and Previous Track. No
+/// host source gives the last three yet. The track usages must stay: macOS
+/// takes a Consumer Control device with Play/Pause and both volume usages
+/// but no track usage for a headset (IOHIDFamily,
+/// `IOHIDEventService::supportsHeadset`).
+const CONSUMER_USAGES: [u8; 8] = [0xe9, 0xea, 0xe2, 0x6f, 0x70, 0xcd, 0xb5, 0xb6];
+const CONSUMER_MUTE: u8 = 1 << 2;
 /// The buttons each pointer reports: 1 to 5 (left, right, middle, back,
 /// forward). A host's buttons 6 to 8 are left out, never refused: a refused
 /// report would also drop the change of the buttons it carries beside them,
@@ -201,6 +223,35 @@ const SYSTEM_REPORT_DESCRIPTOR: [u8; 25] = [
     0xc0,
 ];
 
+/// [`CONSUMER_USAGES`] as one-bit buttons.
+const CONSUMER_REPORT_DESCRIPTOR: [u8; 33] = [
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, // Consumer, Consumer Control, Application
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, // 8 bits
+    0x09, 0xe9, 0x09, 0xea, 0x09, 0xe2, // volume up, volume down, mute
+    0x09, 0x6f, 0x09, 0x70, // display brightness up, down
+    0x09, 0xcd, 0x09, 0xb5, 0x09, 0xb6, // play/pause, next, previous track
+    0x81, 0x02, 0xc0,
+];
+
+/// The Consumer Control bit of a Consumer page usage.
+fn consumer_bit(usage: u16) -> Option<u8> {
+    let bit = CONSUMER_USAGES
+        .iter()
+        .position(|&u| u16::from(u) == usage)?;
+    Some(1 << bit)
+}
+
+/// The Consumer Control bit that a Keyboard page Mute, Volume Up or Volume
+/// Down is sent as.
+fn volume_bit(usage: u8) -> Option<u8> {
+    match usage {
+        0x7f => consumer_bit(0xe2),
+        0x80 => consumer_bit(0xe9),
+        0x81 => consumer_bit(0xea),
+        _ => None,
+    }
+}
+
 const fn hid_descriptor(report: usize) -> [u8; 9] {
     [
         9,
@@ -218,10 +269,11 @@ const fn hid_descriptor(report: usize) -> [u8; 9] {
 /// Each interface's interface, HID and endpoint descriptors.
 const INTERFACE_BYTES: usize = 9 + 9 + 7;
 
-/// The configuration descriptor, with the System Control interface last
-/// where `system`.
-fn configuration_descriptor(system: bool) -> Vec<u8> {
-    let interfaces = if system { MAX_INTERFACES } else { INTERFACES };
+/// The configuration descriptor, with the System Control interface after
+/// the others where `system` and the Consumer Control interface last where
+/// `consumer`.
+fn configuration_descriptor(system: bool, consumer: bool) -> Vec<u8> {
+    let interfaces = INTERFACES + usize::from(system) + usize::from(consumer);
     let total = 9 + interfaces * INTERFACE_BYTES;
     let header = [
         9,
@@ -239,6 +291,13 @@ fn configuration_descriptor(system: bool) -> Vec<u8> {
         &hid_descriptor(SYSTEM_REPORT_DESCRIPTOR.len()),
         &[7, 5, SYSTEM_ENDPOINT, 3, SYSTEM_REPORT as u8, 0, 1],
     ];
+    let consumer_parts: [&[u8]; 3] = [
+        // Report-protocol Consumer Control. USB 2.0 9.2.3 numbers
+        // interfaces without gaps, so its number is the last.
+        &[9, 4, (interfaces - 1) as u8, 0, 1, 3, 0, 0, 0],
+        &hid_descriptor(CONSUMER_REPORT_DESCRIPTOR.len()),
+        &[7, 5, CONSUMER_ENDPOINT, 3, CONSUMER_REPORT as u8, 0, 1],
+    ];
     let parts: [&[u8]; 10] = [
         &header,
         &[9, 4, KEYBOARD as u8, 0, 1, 3, 1, 1, 0], // boot keyboard
@@ -251,10 +310,12 @@ fn configuration_descriptor(system: bool) -> Vec<u8> {
         &hid_descriptor(MOUSE_REPORT_DESCRIPTOR.len()),
         &[7, 5, MOUSE_ENDPOINT, 3, MOUSE_REPORT as u8, 0, 1],
     ];
-    let extra: &[&[u8]] = if system { &system_parts } else { &[] };
+    let system_parts: &[&[u8]] = if system { &system_parts } else { &[] };
+    let consumer_parts: &[&[u8]] = if consumer { &consumer_parts } else { &[] };
     let bytes: Vec<u8> = parts
         .iter()
-        .chain(extra)
+        .chain(system_parts)
+        .chain(consumer_parts)
         .flat_map(|part| part.iter().copied())
         .collect();
     debug_assert_eq!(bytes.len(), total);
@@ -320,10 +381,18 @@ pub struct Peripheral {
     configuration: u8,
     control: Control,
     /// The keyboard's, pointer's and mouse's, then the System Control
-    /// interface's where [`Self::system`].
+    /// interface's where [`Self::system`] and the Consumer Control
+    /// interface's where [`Self::consumer`].
     interfaces: [Interface; MAX_INTERFACES],
     /// The device has the System Control interface.
     system: bool,
+    /// The device has the Consumer Control interface.
+    consumer: bool,
+    /// The [`CONSUMER_USAGES`] held, as their bits.
+    consumer_held: u8,
+    /// Consumer Control reports queued, and those the guest read.
+    consumer_queued: u64,
+    consumer_read: u64,
     /// The LEDs the host last set: Num, Caps, Scroll, Compose, Kana lock
     /// as bits 0..4.
     leds: u8,
@@ -359,6 +428,10 @@ impl Peripheral {
             control: Control::Idle,
             interfaces: interfaces(),
             system: false,
+            consumer: false,
+            consumer_held: 0,
+            consumer_queued: 0,
+            consumer_read: 0,
             leds: 0,
             modifiers: 0,
             held: Vec::new(),
@@ -379,13 +452,41 @@ impl Peripheral {
         }
     }
 
-    /// How many interfaces the device has.
-    fn count(&self) -> usize {
-        if self.system {
-            MAX_INTERFACES
-        } else {
-            INTERFACES
+    /// The device with the Consumer Control interface after the others.
+    pub fn with_consumer_control(self) -> Self {
+        Self {
+            consumer: true,
+            ..self
         }
+    }
+
+    /// The place in [`Self::interfaces`] of the interface the guest numbers
+    /// `number`; `None` where the device has none.
+    fn place(&self, number: u8) -> Option<usize> {
+        let optional = [(self.system, SYSTEM), (self.consumer, CONSUMER)];
+        (KEYBOARD..INTERFACES)
+            .chain(optional.into_iter().filter_map(|(has, n)| has.then_some(n)))
+            .nth(usize::from(number))
+    }
+
+    /// Press and release the key of Consumer page `usage`, for a host key
+    /// that reports presses alone, as a laptop's brightness keys do through
+    /// ACPI. Like any report, it queues only while the device is configured.
+    pub fn consumer_tap(&mut self, usage: u16) -> Result<()> {
+        if !self.consumer {
+            return Err(refuse!("the keyboard has no Consumer Control interface"));
+        }
+        let bit =
+            consumer_bit(usage).ok_or(refuse!("not a Consumer usage this keyboard reports"))?;
+        self.queue(CONSUMER, alloc::vec![self.consumer_held | bit]);
+        self.queue(CONSUMER, alloc::vec![self.consumer_held & !bit]);
+        Ok(())
+    }
+
+    /// Consumer Control reports queued for the guest and those it read, for
+    /// the owner's log: whether the volume and brightness keys reach macOS.
+    pub fn consumer_reports(&self) -> (u64, u64) {
+        (self.consumer_queued, self.consumer_read)
     }
 
     /// Ask the host to sleep: System Sleep pressed, then released. Like any
@@ -410,6 +511,29 @@ impl Peripheral {
     /// device reads the current state with GET_REPORT.
     pub fn input(&mut self, input: Input) -> Result<()> {
         match input {
+            Input::Key { usage, pressed } if self.consumer && volume_bit(usage).is_some() => {
+                // In place of the keyboard report, never beside it: macOS
+                // would step the volume for each.
+                let bit = volume_bit(usage).expect("the guard found it");
+                if bit == CONSUMER_MUTE {
+                    // Muted at the press and released at once: macOS repeats
+                    // a held Consumer Mute, which would keep toggling, where
+                    // it leaves a held Keyboard Mute alone (IOHIDFamily,
+                    // `IOHIDKeyboardFilter.mm`, `isNotRepeated`).
+                    if pressed {
+                        self.consumer_tap(0xe2)?;
+                    }
+                    return Ok(());
+                }
+                let held = if pressed {
+                    self.consumer_held | bit
+                } else {
+                    self.consumer_held & !bit
+                };
+                if core::mem::replace(&mut self.consumer_held, held) != held {
+                    self.queue(CONSUMER, alloc::vec![held]);
+                }
+            }
             Input::Key { usage, pressed } => {
                 if let 0xe0..=0xe7 = usage {
                     let bit = 1 << (usage - 0xe0);
@@ -531,6 +655,7 @@ impl Peripheral {
     fn queue(&mut self, interface: usize, report: Vec<u8>) {
         if self.configuration != 0 {
             self.interfaces[interface].push(report);
+            self.consumer_queued += u64::from(interface == CONSUMER);
         }
     }
 
@@ -578,6 +703,7 @@ impl Peripheral {
             POINTER => self.pointer_report(0, 0).to_vec(),
             // System Control's buttons are pressed and released at once.
             SYSTEM => alloc::vec![0; SYSTEM_REPORT],
+            CONSUMER => alloc::vec![self.consumer_held; CONSUMER_REPORT],
             _ => self.mouse_report(0, 0, 0, 0).to_vec(),
         }
     }
@@ -588,6 +714,7 @@ impl Peripheral {
             POINTER_ENDPOINT => Some(POINTER),
             MOUSE_ENDPOINT => Some(MOUSE),
             SYSTEM_ENDPOINT if self.system => Some(SYSTEM),
+            CONSUMER_ENDPOINT if self.consumer => Some(CONSUMER),
             _ => None,
         }
     }
@@ -605,8 +732,9 @@ impl Peripheral {
         let value = u16::from_le_bytes([setup[2], setup[3]]);
         let index = u16::from_le_bytes([setup[4], setup[5]]);
         let configured = self.configuration != 0;
-        let interface = usize::from(index as u8);
-        let count = self.count();
+        // Its place, or one past the last for a number the device lacks.
+        let interface = self.place(index as u8).unwrap_or(MAX_INTERFACES);
+        let count = MAX_INTERFACES;
         let reply = |bytes: &[u8]| Ok(Outcome::Data(bytes.to_vec()));
         match (kind, request) {
             (0x80, GET_STATUS) => reply(&[1, 0]), // self-powered
@@ -633,7 +761,7 @@ impl Peripheral {
             }
             (0x80, GET_DESCRIPTOR) => match ((value >> 8) as u8, value as u8) {
                 (DEVICE, 0) => reply(&DEVICE_DESCRIPTOR),
-                (CONFIGURATION, 0) => reply(&configuration_descriptor(self.system)),
+                (CONFIGURATION, 0) => reply(&configuration_descriptor(self.system, self.consumer)),
                 (STRING, 0) => reply(&[4, STRING, 0x09, 0x04]),
                 (STRING, 1) if index == ENGLISH => reply(&string("Stela")),
                 (STRING, 2) if index == ENGLISH => reply(&string("Stela Keyboard and Pointers")),
@@ -642,13 +770,15 @@ impl Peripheral {
             (0x81, GET_DESCRIPTOR) if interface < count => {
                 match ((value >> 8) as u8, value as u8) {
                     (HID, 0) => {
-                        let start = 9 + interface * INTERFACE_BYTES + 9;
-                        reply(&configuration_descriptor(self.system)[start..start + 9])
+                        let start = 9 + usize::from(index as u8) * INTERFACE_BYTES + 9;
+                        let whole = configuration_descriptor(self.system, self.consumer);
+                        reply(&whole[start..start + 9])
                     }
                     (REPORT, 0) => reply(match interface {
                         KEYBOARD => &KEYBOARD_REPORT_DESCRIPTOR[..],
                         POINTER => &POINTER_REPORT_DESCRIPTOR[..],
                         SYSTEM => &SYSTEM_REPORT_DESCRIPTOR[..],
+                        CONSUMER => &CONSUMER_REPORT_DESCRIPTOR[..],
                         _ => &MOUSE_REPORT_DESCRIPTOR[..],
                     }),
                     _ => Err(Stall),
@@ -790,6 +920,7 @@ impl Peripheral {
             self.buttons_read = report[0];
             self.note_buttons();
         }
+        self.consumer_read += u64::from(n == CONSUMER);
         let report = self.report(n, report);
         let length = report.len().min(buffer.len());
         buffer[..length].copy_from_slice(&report[..length]);

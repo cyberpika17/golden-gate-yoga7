@@ -24,12 +24,18 @@
 //! are few while the preload runs ([`RECORD_READS`]): each costs a command
 //! as a chunk does, and a record inside the chunk in flight or the next
 //! ones ([`SOON`]) waits for them instead of reading again ([`Asked`]).
+//!
+//! The same card serves the pack writer's merges ([`MergeReads`]) and the
+//! records read ahead of any lookup. The staged partition takes 64 commands
+//! whatever the disk behind it does, so on a medium that serves them one at a
+//! time what is queued there is only a line a lookup's record stands at the
+//! end of: [`merge_reads`] and [`ahead_reads`] keep it short.
 use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use stela_drivers::block::{BlockDevice, Command};
+use stela_drivers::block::{BlockDevice, Command, Identity, Transport};
 use stela_engine::machine::Looked;
 use stela_engine::translations::pack::{
-    DecodeScratch, DecodedRecord, MAX_SEGMENTS, Pack, Store, Stored, Wanted,
+    DecodeScratch, DecodedRecord, FileReads, MAX_SEGMENTS, Pack, Store, Stored, Wanted,
 };
 use stela_engine::translations::{Digest, StoredRecord};
 use stela_formats::journal;
@@ -491,6 +497,122 @@ impl FileRead {
     /// The bytes read, once every device read ended: `None` when one failed.
     pub fn bytes(&self) -> Option<&[u8]> {
         (!self.failed).then(|| &self.buffer[self.skip..self.skip + self.bytes])
+    }
+}
+
+/// The most records, and the most merge reads, being read at once, whatever
+/// the disk's depth.
+pub const MAX_FLIGHTS: usize = 16;
+/// On a disk that serves its commands one at a time ([`one_at_a_time`]), the
+/// merge reads in flight while lookups ask for records, and the reads past
+/// which no record is read ahead of a lookup. On the Yoga 7's microSD card
+/// (2026-12-26: 86250 commands in 150.9 s, 1.75 ms each) a merge kept 16
+/// reads queued, 28 ms a lookup's record stood behind, and a record took
+/// 21.8 ms; four are 7 ms, and still enough to keep the card busy between
+/// two steps of a processor that waits.
+pub const SERIAL_READS: usize = 4;
+/// How long after a lookup asked for a record the merges leave the disk to
+/// the records: a launch asks for them in bursts, and a record past it would
+/// end after its blocks compiled anyway. A merge then takes its full depth
+/// again, so it ends as early as it did on a boot that asks for little.
+pub const ASKED_MICROS: u64 = 1_000_000;
+/// How long the reader goes without a step, while lookups ask for records,
+/// before a processor with guest code to run steps it: every processor that
+/// waits for an interrupt steps it already, and none does while a launch
+/// keeps them all busy.
+pub const UNSTEPPED_MICROS: u64 = 2_000;
+
+/// Whether the disk runs its queued commands one after another: a Bulk-Only
+/// stick or card reader, and an SD card's host. A USB disk that queues (UAS)
+/// counts too, as the staged partition does not tell them apart: there it
+/// costs a merge some of its depth while lookups ask, and nothing else.
+pub fn one_at_a_time(identity: &Identity) -> bool {
+    matches!(identity.transport, Transport::Usb | Transport::SdMmc)
+}
+
+/// The most merge reads to keep in flight on `device`, while a lookup asked
+/// for a record lately (`asked`) or not. Never none: a merge always goes on.
+pub fn merge_reads(device: &dyn BlockDevice, asked: bool) -> usize {
+    let depth = device.depth().clamp(1, MAX_FLIGHTS);
+    match asked && one_at_a_time(device.identity()) {
+        true => depth.min(SERIAL_READS),
+        false => depth,
+    }
+}
+
+/// The records in flight on `device` from which no more is read ahead of a
+/// lookup: those lookups ask for take the full depth.
+pub fn ahead_reads(device: &dyn BlockDevice) -> usize {
+    let depth = device.depth().clamp(1, MAX_FLIGHTS);
+    match one_at_a_time(device.identity()) {
+        true => depth.min(SERIAL_READS),
+        false => depth,
+    }
+}
+
+/// Whether a lookup asked for a record within [`ASKED_MICROS`] of `now`:
+/// `asked` is when one last did, 0 for never, on a counter of `hz` that
+/// another processor may have read a moment ahead of this one.
+pub fn asked_lately(now: u64, asked: u64, hz: u64) -> bool {
+    asked != 0 && now.saturating_sub(asked) < hz / 1_000_000 * ASKED_MICROS
+}
+
+/// Whether a processor with guest code to run steps the reader: a lookup
+/// asked for a record lately and nobody stepped the reader since `stepped`,
+/// [`UNSTEPPED_MICROS`] ago or longer.
+pub fn reader_due(now: u64, asked: u64, stepped: u64, hz: u64) -> bool {
+    asked_lately(now, asked, hz) && now.saturating_sub(stepped) >= hz / 1_000_000 * UNSTEPPED_MICROS
+}
+
+/// The reads of the pack file the writer's merges ask for ([`FileReads`]):
+/// those in flight, by id.
+#[derive(Default)]
+pub struct MergeReads {
+    flights: Vec<(u64, FileRead)>,
+}
+
+impl MergeReads {
+    /// Take the reads that ended and start those asked while the disk has
+    /// room, never waiting for it, no more than [`merge_reads`] at once.
+    /// What `held`, a background preload, has is copied, never read.
+    pub fn step(
+        &mut self,
+        device: &mut dyn BlockDevice,
+        extents: &[Extent],
+        held: Option<&Bulk>,
+        asked: bool,
+        reads: &mut FileReads,
+    ) {
+        let mut at = 0;
+        while at < self.flights.len() {
+            if self.flights[at].1.poll(device) {
+                let (id, read) = self.flights.swap_remove(at);
+                reads.finish(id, read.bytes().map(<[u8]>::to_vec));
+            } else {
+                at += 1;
+            }
+        }
+        let depth = merge_reads(device, asked);
+        let mut started = false;
+        while self.flights.len() < depth && device.room() {
+            let Some((id, offset, bytes)) = reads.take_asked() else {
+                break;
+            };
+            if let Some(held) = held.and_then(|bulk| bulk.bytes(offset, bytes)) {
+                reads.finish(id, Some(held.to_vec()));
+                continue;
+            }
+            match FileRead::start(device, extents, offset, bytes) {
+                Some(read) => {
+                    started = true;
+                    self.flights.push((id, read));
+                }
+                None => reads.finish(id, None),
+            }
+        }
+        if started {
+            device.commit();
+        }
     }
 }
 

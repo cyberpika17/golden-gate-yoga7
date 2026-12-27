@@ -1,7 +1,7 @@
 //! The DER dictionaries AppleKeyStore exchanges: a SET of SEQUENCEs, each a
 //! UTF8String key and its value, in key order (libaks `encode_list_dict`).
 use crate::Result;
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use stela_contracts::refuse;
 
 pub(super) fn number(value: u8) -> Vec<u8> {
@@ -12,12 +12,17 @@ pub(super) fn number(value: u8) -> Vec<u8> {
     }
 }
 
-/// Only fixed-size, internally authored fields reach this encoder.
+/// Only bounded fields reach this encoder: an IPC message is below 64 KiB.
+/// Allocated at its final size, so a secret in it is never left behind by a
+/// growing buffer.
 pub(super) fn tagged(tag: u8, bytes: &[u8]) -> Vec<u8> {
-    assert!(bytes.len() < 256);
-    let mut result = vec![tag];
-    if bytes.len() >= 128 {
-        result.push(0x81);
+    assert!(bytes.len() < 0x1_0000);
+    let mut result = Vec::with_capacity(4 + bytes.len());
+    result.push(tag);
+    match bytes.len() {
+        0..=0x7f => {}
+        0x80..=0xff => result.push(0x81),
+        length => result.extend_from_slice(&[0x82, (length >> 8) as u8]),
     }
     result.push(bytes.len() as u8);
     result.extend_from_slice(bytes);
@@ -81,4 +86,29 @@ fn element(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8])> {
         return Err(malformed());
     }
     Ok(rest.split_at(length))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stela_formats::der::Cursor;
+
+    #[test]
+    fn lengths_are_minimal_der_at_every_width() {
+        for (length, header) in [
+            (0, &[4, 0][..]),
+            (127, &[4, 0x7f]),
+            (128, &[4, 0x81, 0x80]),
+            (255, &[4, 0x81, 0xff]),
+            (256, &[4, 0x82, 1, 0]),
+            (0xffff, &[4, 0x82, 0xff, 0xff]),
+        ] {
+            let value = alloc::vec![7; length];
+            let encoded = tagged(4, &value);
+            assert_eq!(&encoded[..header.len()], header);
+            let mut cursor = Cursor(&encoded);
+            assert_eq!(cursor.take(4).unwrap().value, value);
+            cursor.end().unwrap();
+        }
+    }
 }

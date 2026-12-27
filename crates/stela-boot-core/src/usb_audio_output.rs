@@ -21,7 +21,7 @@
 //! ([`Playback`] answers `None` then): the output keeps what the router
 //! wrote, at most [`HIGH_FRAMES`], and the last count it read, for the next
 //! turn.
-use crate::guest_audio::{HIGH_FRAMES, HostOutput, REFILL_FRAMES};
+use crate::guest_audio::{HIGH_FRAMES, HostOutput};
 use alloc::{format, string::String, vec, vec::Vec};
 use stela_drivers::audio::{Direction, PcmFormat};
 use stela_drivers::usb::audio::{Error, Format, Progress, UsbAudio};
@@ -32,6 +32,9 @@ const MS: usize = RATE as usize / 1000;
 /// The least a quiet stream holds: 24 ms of silence, so a service turn up
 /// to that late still finds frames queued.
 pub const KEEP_FRAMES: usize = 24 * MS;
+/// The silence a stream starts on, 60 ms: the router adds its own in front
+/// of the guest's sound (`Router::prime`).
+const REFILL_FRAMES: usize = 60 * MS;
 
 /// What the output asks of a USB audio function. `None` from a call means
 /// the host drivers were busy and nothing was done.

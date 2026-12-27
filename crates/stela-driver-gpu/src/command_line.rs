@@ -11,6 +11,7 @@ use alloc::{format, string::String, vec::Vec};
 pub const REGISTERED: &[&str] = include!(concat!(env!("OUT_DIR"), "/parameters.rs"));
 
 /// TTM's limit for an integrated GPU whose share of RAM is `share` pages,
+/// the heap's slack it may take among them (`host_memory::page_bound`),
 /// which Linux also sees as all its RAM (the page catalog's limit).
 ///
 /// The limit is twice the share. amdgpu sizes its GTT by TTM's limit and

@@ -409,6 +409,10 @@ pub struct UsbCables {
     /// The keyboard also has a HID System Control interface, for the
     /// host's request that the guest sleep ([`AppleDevices::system_sleep`]).
     pub system_control: bool,
+    /// The keyboard also has a HID Consumer Control interface, which the
+    /// volume and mute keys then go through, and the host's brightness keys
+    /// ([`AppleDevices::consumer_tap`]).
+    pub consumer_control: bool,
     /// An emulated Magic Trackpad 2 fed the host's touch frames, on the
     /// hub's last port at full speed; refused by a build without
     /// stela-soc's `trackpad` feature.
@@ -1517,16 +1521,22 @@ impl Devices for AppleDevices {
     }
 
     fn take_host_service(&mut self) -> bool {
-        self.usb_masters
-            .iter_mut()
-            .fold(core::mem::take(&mut self.frame_presented), |due, master| {
+        self.usb_masters.iter_mut().fold(
+            core::mem::take(&mut self.frame_presented),
+            |due, master| {
                 let camera = master
                     .peripheral
                     .as_ref()
                     .and_then(|hub| hub.ports.camera.as_ref())
                     .is_some_and(|camera| camera.due());
-                master.session.take_due() | due | camera
-            })
+                let speaker = master
+                    .peripheral
+                    .as_mut()
+                    .and_then(|hub| hub.ports.audio.as_mut())
+                    .is_some_and(|speaker| speaker.take_due());
+                master.session.take_due() | due | camera | speaker
+            },
+        )
     }
 
     fn device_name(&self, physical: u64) -> Option<&'static str> {

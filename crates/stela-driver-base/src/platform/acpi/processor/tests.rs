@@ -350,3 +350,173 @@ fn only_mwait_states_wait_with_mwait() {
         state(Enter::Mwait(0x20))
     ]));
 }
+
+/// The Yoga 7 83JR's `_CST` (Ryzen AI 7 350): C1 by MWAIT in 1 us, and C2
+/// and C3 by System I/O in 18 and 350 us.
+fn yoga(allow_io: bool) -> Vec<Admitted> {
+    let io = |kind, latency_us, port| CState {
+        kind,
+        latency_us,
+        power_mw: 0,
+        entry: Entry::SystemIo(port),
+    };
+    let cst = [declared(1, 1, 2, 1, 0), io(2, 18, 0x414), io(3, 350, 0x415)];
+    admit(&cst, &Cpu { allow_io, ..ZEN5 }).0
+}
+
+#[test]
+fn a_cpu_whose_short_waits_are_mwaits_never_polls_first() {
+    // Its short waits end by a store, its long ones by an interrupt.
+    assert!(needs_no_poll(&yoga(true)));
+    assert!(needs_no_poll(&yoga(false)));
+    let mut halts_first = yoga(true);
+    halts_first[0].enter = Enter::Halt;
+    assert!(!needs_no_poll(&halts_first));
+    let mut halts_deeper = yoga(true);
+    halts_deeper[1].enter = Enter::Halt;
+    assert!(!needs_no_poll(&halts_deeper));
+    assert!(!needs_no_poll(&yoga(true)[1..]), "no MWAIT for short waits");
+    assert!(!needs_no_poll(&[]), "no state to choose halts");
+}
+
+#[test]
+fn the_yoga_takes_a_deep_state_only_for_a_wait_that_pays_for_it() {
+    let states = yoga(true);
+    for (budget_us, kind) in [
+        (Some(20), 1),
+        (Some(35), 1),
+        (Some(36), 2),
+        (Some(280), 2),
+        (Some(699), 2),
+        (Some(700), 3),
+        (Some(5_000), 3),
+        (None, 3),
+    ] {
+        assert_eq!(select(&states, budget_us).unwrap().kind, kind);
+    }
+}
+
+/// The share of irregular waits, in percent, that the Yoga's chooser spends in
+/// C3: random waits of about `mean_us` on average (exponential, as independent
+/// wakes make them), each ended by a timer `period_us` apart at the latest, and
+/// measured with the state's declared exit in them.
+fn c3_percent(mean_us: u64, period_us: u64) -> u64 {
+    // -ln((i + 0.5) / 16) in thousandths.
+    const QUANTILES: [u64; 16] = [
+        3466, 2367, 1856, 1520, 1269, 1068, 901, 758, 633, 521, 421, 330, 247, 170, 98, 32,
+    ];
+    const WAITS: u64 = 50_000;
+    let states = yoga(true);
+    let mut history = IdleHistory::default();
+    let (mut random, mut now, mut deep) = (0x9e37_79b9_7f4a_7c15u64, 0, 0);
+    for _ in 0..WAITS {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        let timer = period_us - now % period_us;
+        let idle = (QUANTILES[(random >> 60) as usize] * mean_us / 1000).min(timer);
+        let state = choose(&states, Some(timer), &history).unwrap();
+        deep += u64::from(state.kind == 3);
+        let measured = idle + state.latency_us;
+        history.record(idled_us(state, measured));
+        now += measured + 50;
+    }
+    deep * 100 / WAITS
+}
+
+#[test]
+fn irregular_waits_take_c3_only_when_most_of_them_are_long() {
+    // The averages the laptop's log shows idle processors: the boot one, which
+    // a 1 ms tick also wakes, one that others wake often, and a quiet one.
+    let boot = c3_percent(282, 1_000);
+    assert!(boot <= 2, "boot processor {boot}%");
+    let distant_timer = c3_percent(282, 10_000);
+    assert!(
+        distant_timer <= 2,
+        "short waits, distant timer {distant_timer}%"
+    );
+    let woken_often = c3_percent(750, 10_000);
+    assert!(woken_often <= 30, "woken often {woken_often}%");
+    let quiet = c3_percent(2_660, 10_000);
+    assert!(quiet >= 70, "most of the saving is kept: quiet {quiet}%");
+}
+
+#[test]
+fn an_io_state_needs_a_history_that_reaches_it() {
+    let states = yoga(true);
+    let mut history = IdleHistory::default();
+    let kind = |timer, history: &IdleHistory| choose(&states, timer, history).unwrap().kind;
+    // Nothing known yet: neither a distant timer nor none is enough.
+    assert_eq!(kind(Some(10_000), &history), 1);
+    assert_eq!(kind(None, &history), 1);
+    // Three of eight waits long enough for C3, then five.
+    for us in [10, 5_000, 100, 9_000, 300, 15_000, 40, 200] {
+        history.record(us);
+    }
+    assert_eq!(history.typical_us(), None);
+    assert_eq!(kind(Some(10_000), &history), 2);
+    assert_eq!(kind(None, &history), 2);
+    for us in [6_000, 5_000, 800] {
+        history.record(us);
+    }
+    assert_eq!(history.typical_us(), None);
+    assert_eq!(kind(Some(10_000), &history), 3);
+    assert_eq!(kind(None, &history), 3);
+    assert_eq!(kind(Some(500), &history), 2, "the timer ends it first");
+}
+
+#[test]
+fn an_io_states_own_exit_does_not_keep_it_chosen() {
+    let states = yoga(true);
+    let (c1, c2, c3) = (&states[0], &states[1], &states[2]);
+    assert_eq!(idled_us(c3, 5_350), 5_000);
+    assert_eq!(idled_us(c3, 400), 200, "at least half");
+    assert_eq!(idled_us(c2, 48), 30);
+    assert_eq!(idled_us(c1, 48), 48, "an MWAIT state's is left in");
+    // Regular waits that pay for the state above but not the one they start in.
+    for (idle, before, after) in [(400, 3, 2), (25, 2, 1)] {
+        let mut history = IdleHistory::default();
+        for _ in 0..IDLE_INTERVALS {
+            history.record(states[before - 1].residency_us);
+        }
+        let pick = |history: &IdleHistory| choose(&states, Some(10_000), history).unwrap();
+        assert_eq!(pick(&history).kind, before as u64);
+        for _ in 0..2 * IDLE_INTERVALS {
+            let state = pick(&history);
+            history.record(idled_us(state, idle + state.latency_us));
+        }
+        assert_eq!(pick(&history).kind, after);
+    }
+}
+
+#[test]
+fn mwait_states_are_chosen_by_the_timer_and_typical_interval_alone() {
+    let mut states = yoga(true);
+    for state in &mut states {
+        state.enter = Enter::Mwait(0);
+        assert_eq!(idled_us(state, 400), 400);
+    }
+    // No typical value, so the timer decides, whatever the intervals were.
+    let mut history = IdleHistory::default();
+    for us in [10, 5_000, 100, 9_000, 300, 15_000, 40, 200] {
+        assert_eq!(choose(&states, Some(10_000), &history).unwrap().kind, 3);
+        history.record(us);
+    }
+    assert_eq!(history.typical_us(), None);
+    assert_eq!(choose(&states, Some(10_000), &history).unwrap().kind, 3);
+    assert_eq!(choose(&states, Some(500), &history).unwrap().kind, 2);
+    assert_eq!(choose(&states, None, &history).unwrap().kind, 3);
+    for _ in 0..IDLE_INTERVALS {
+        history.record(50);
+    }
+    assert_eq!(choose(&states, Some(10_000), &history).unwrap().kind, 2);
+    assert_eq!(choose(&states, Some(20), &history).unwrap().kind, 1);
+}
+
+#[test]
+fn a_processor_that_runs_nothing_takes_the_deepest_io_state() {
+    assert_eq!(deepest_io_port(&yoga(true)), Some(0x415));
+    assert_eq!(deepest_io_port(&yoga(true)[..2]), Some(0x414));
+    assert_eq!(deepest_io_port(&yoga(false)), None);
+    assert_eq!(deepest_io_port(&[]), None);
+}

@@ -723,7 +723,7 @@ pub(crate) fn boot(
 /// guest's floor (`host_memory::pack_budget`), less `pending` bytes the
 /// loader allocates before it reserves the parts: a cache, it never stops
 /// the boot. Rewriting its pack needs the storage drivers. With
-/// `background` (`--pack-preload`, on unless `off`) a pack read on demand
+/// `background` (`--pack-preload on`) a pack read on demand
 /// also gets the memory its budget leaves, to be read into once macOS runs.
 /// With `store_esp` (`--store-esp`) the volume may be an EFI system partition.
 fn translation_store(
@@ -1328,6 +1328,7 @@ fn load(
                 bytes: wifi_saved.len() as u64,
             },
             gpu_share: gpu,
+            gpu_own: storage::gpu_plan().own(),
             gpu_pages: pages,
             gpu_pages_held: pages_held,
             gpu_arena_keep: arena_keep,

@@ -191,7 +191,7 @@ fn a_full_ring_drops_its_oldest_frames_and_asks_for_service() {
         }
         a.packet(STREAM, Token::Out, &mut bytes).unwrap();
         if first {
-            // One 1 ms packet is under the 5 ms that asks for service.
+            // One 1 ms packet is under the 20 ms that asks for service.
             assert!(!a.take_due());
             first = false;
         }

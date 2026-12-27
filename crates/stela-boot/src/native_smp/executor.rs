@@ -873,6 +873,12 @@ pub(crate) unsafe fn start(
     })
 }
 
+/// The processors that run no PE and wait at a System I/O port, and those
+/// that took one (`PES CSTATES`).
+pub(crate) fn parked_io() -> (u32, u32) {
+    park::io()
+}
+
 /// The first PE's AP of each core class no processor measured measures it
 /// (`HOST SPEED`), one at a time, each within the calibration's own bound.
 /// Every AP is ready or left out by now, so this takes no AP's startup

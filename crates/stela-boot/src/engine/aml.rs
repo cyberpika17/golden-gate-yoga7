@@ -47,7 +47,7 @@ use core::{
     cell::{Cell, RefCell},
     ffi::{c_char, c_void},
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
 };
 use stela_boot_core::{
     acpi_hardware::{self as hardware_mode, Admit, EcGovernor, SciGovernor},
@@ -1306,6 +1306,9 @@ const BACKLIGHTS: usize = 8;
 static BRIGHTNESS: [AtomicU32; BACKLIGHTS] = [const { AtomicU32::new(0) }; BACKLIGHTS];
 /// The last brightness notification of any device since the poll took it.
 static BRIGHTNESS_SEEN: AtomicU32 = AtomicU32::new(0);
+/// The HID Consumer usage of the last brightness key the panel followed,
+/// for the guest's keyboard, 0 for none ([`take_brightness_key`]).
+static BRIGHTNESS_GUEST: AtomicU16 = AtomicU16::new(0);
 /// `--brightness-keys`: the brightness notifications are followed.
 static BRIGHTNESS_KEYS: AtomicBool = AtomicBool::new(false);
 /// The notifications, by device and value, the boot log has named.
@@ -1315,6 +1318,22 @@ static NOTIFY_NAMED: stela_boot_core::panel_backlight::Named<32> =
 /// Follow the brightness notifications (`--brightness-keys`).
 pub(super) fn follow_brightness_keys(on: bool) {
     BRIGHTNESS_KEYS.store(on, Ordering::Release);
+}
+
+/// The brightness key to give the guest since the last call, as its HID
+/// Consumer usage. The panel's backlight stays the host's alone: the guest's
+/// Mac has an external display and no backlight, so macOS has nothing of its
+/// own to step for the key, and the panel never steps twice for one press.
+/// An app in macOS that dims external displays by itself may follow the key
+/// as well.
+pub(super) fn take_brightness_key() -> Option<u16> {
+    if BRIGHTNESS_GUEST.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    match BRIGHTNESS_GUEST.swap(0, Ordering::AcqRel) {
+        0 => None,
+        usage => Some(usage),
+    }
 }
 /// The ASUS WMI event notifications since the poll took them; any number of
 /// them has the poll drain the firmware's queue
@@ -2827,6 +2846,11 @@ impl HostAcpi {
         let seen = BRIGHTNESS_SEEN.swap(0, Ordering::AcqRel);
         if !BRIGHTNESS_KEYS.load(Ordering::Acquire) {
             return;
+        }
+        // Each notification merges with others of its poll as the panel's
+        // steps do, a held key's repeats among them.
+        if let Some(usage) = stela_boot_core::panel_backlight::consumer_usage(seen) {
+            BRIGHTNESS_GUEST.store(usage, Ordering::Release);
         }
         if self.step_wmi_ec_backlight(seen) {
             return;

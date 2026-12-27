@@ -721,6 +721,7 @@ fn a_filling_heap_sheds_the_stores_entries_and_then_lets_the_segments_go() {
     assert!(most >= cap / 2 && most < cap * 2, "{most} of {cap}");
     assert_eq!(shed(&run), 1, "reported once: {:?}", run.events);
     assert!(run.writer.stats().sheds >= 2);
+    assert_eq!(run.writer.stats().heap_sheds, run.writer.stats().sheds);
     let written = keys(&disk.bytes);
     assert!(!written.is_empty());
 
@@ -1315,6 +1316,7 @@ fn boot_over_pack(
     let read: u64 = file.segments.iter().map(Segment::bytes).sum();
     assert!(read > limit / 2, "{read} of {limit}");
     let mut run = Run::new(file, 2);
+    let first_boot = disk.reads;
     let used: Vec<Digest> = (0..300).map(page_key).collect();
     run.boot.found = used.clone();
     run.boot.bound = 200;
@@ -1329,6 +1331,8 @@ fn boot_over_pack(
     }
     run.run(&mut disk, 3 * FIRST_DELTA_SECONDS).unwrap();
     let stats = run.writer.stats();
+    // Every read a merge made is reported, those its write made too.
+    assert_eq!(stats.file_reads, disk.reads - first_boot, "{stats:?}");
     run.stop(&mut disk).unwrap();
     (run.events, stats, keys(&disk.bytes), used)
 }

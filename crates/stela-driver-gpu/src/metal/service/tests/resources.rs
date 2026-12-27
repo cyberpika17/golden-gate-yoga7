@@ -14,11 +14,11 @@ use crate::metal::{
         wire::{
             AUTOMATIC, BufferRangeRequest, BufferResponse, Empty, FormatAlignmentsResponse, Handle,
             HeapBufferSizeRequest, HeapDescriptorRecord, HeapUsageRequest, HeapUsageResponse,
-            NewBufferRequest, NewHeapBufferRequest, NewImportedBufferRequest,
-            NewTextureViewRequest, Operation, PixelFormatRequest, Raw, RegionRecord,
-            SamplerDescriptorRecord, SamplerResponse, SizeAndAlignRecord, SparseTileRequest,
-            SparseTileResponse, Status, TextureBytesRequest, TextureDescriptorRecord,
-            TextureResponse,
+            NewBufferRequest, NewHeapBufferRequest, NewImportedBufferAtRequest,
+            NewImportedBufferRequest, NewTextureViewRequest, Operation, PixelFormatRequest, Raw,
+            RegionRecord, SamplerDescriptorRecord, SamplerResponse, SizeAndAlignRecord,
+            SparseTileRequest, SparseTileResponse, Status, TextureBytesRequest,
+            TextureDescriptorRecord, TextureResponse,
         },
     },
 };
@@ -522,6 +522,61 @@ fn a_cpu_reaches_buffers_of_imported_memory() {
     assert_eq!(new(&mut service, memory, long), Status::Invalid);
     assert_eq!(new(&mut service, memory, request), Status::Ok);
     assert_eq!(new(&mut service, memory, request), Status::StaleHandle);
+}
+
+/// As in Espresso's 16-byte buffers 8 bytes into a page: macOS sets bit 20 on
+/// a buffer within a page, which the SDK does not document.
+#[test]
+fn imported_buffers_take_the_undocumented_option_and_no_other() {
+    const SEEN: u64 = 1 << 20;
+    let mut service = service_on(MockBackend::new());
+    let connection = connect(&mut service);
+    let mut whole = |raw| {
+        let request = NewImportedBufferRequest {
+            memory: imported(&mut service, connection, 4096),
+            length: 4096,
+            options: raw,
+        };
+        call::<_, BufferResponse>(
+            &mut service,
+            connection,
+            Operation::NewImportedBuffer,
+            &request,
+            &mut Memory::default(),
+        )
+    };
+    let refused = |raw| Outcome {
+        status: Status::Malformed,
+        reason: "resource options",
+        raw: Some(Raw::Bits(raw)),
+    };
+    assert_ne!(whole(SEEN).unwrap().handle, 0);
+    // The documented fields beside it still decide.
+    let private = SEEN | options(StorageMode::Private);
+    assert_eq!(status(whole(private)), Status::Invalid);
+    for raw in [1 << 21, SEEN | 1 << 21] {
+        assert_eq!(whole(raw).unwrap_err(), refused(raw));
+    }
+
+    let mut within = |raw| {
+        let request = NewImportedBufferAtRequest {
+            memory: imported(&mut service, connection, 4096),
+            offset: 8,
+            length: 16,
+            options: raw,
+        };
+        call::<_, BufferResponse>(
+            &mut service,
+            connection,
+            Operation::NewImportedBufferAt,
+            &request,
+            &mut Memory::default(),
+        )
+    };
+    let buffer = within(SEEN).unwrap();
+    assert_ne!(buffer.handle, 0);
+    assert_eq!(buffer.gpu_address % 4096, 8);
+    assert_eq!(within(1 << 21).unwrap_err(), refused(1 << 21));
 }
 
 #[test]

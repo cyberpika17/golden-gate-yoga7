@@ -23,7 +23,9 @@ use core::{
     ptr,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
-use stela_boot_core::guest_audio::{self, HIGH_FRAMES, HostOutput, Router, Stream};
+use stela_boot_core::guest_audio::{
+    self, HIGH_FRAMES, Held, HostOutput, Level, Router, Stream,
+};
 use stela_boot_core::usb_audio_output::{Playback, UsbOutput};
 use stela_drivers::{
     audio::{PcmFormat, acp70::feed::RING_FRAMES as MICROPHONE_FRAMES},
@@ -187,7 +189,7 @@ pub(super) fn start_hda_output(hosts: &mut Vec<Host>, root: u64) {
                     output: started,
                     root,
                     frame,
-                    queued: 0,
+                    held: Held::default(),
                     pending: Vec::new(),
                 })));
                 return;
@@ -347,8 +349,8 @@ struct HdaOutput {
     /// The loader root its registers and DMA pages are reached through.
     root: u64,
     frame: usize,
-    /// Frames the ring held at the last look.
-    queued: usize,
+    /// What the ring held at the last look.
+    held: Held,
     /// PCM the guest played in a turn the host drivers' lock was busy, at
     /// most the router's high mark.
     pending: Vec<u8>,
@@ -365,6 +367,7 @@ impl HdaOutput {
                 .host
                 .output_status(&self.output)
                 .map_err(|error| format!("{error:?}"))?;
+            let looked = super::host::fresh_counter();
             let mut queued = status.queued_bytes;
             if !self.pending.is_empty() {
                 let written = self
@@ -376,7 +379,7 @@ impl HdaOutput {
                 // router keeps it.
                 self.pending.clear();
             }
-            self.queued = queued / self.frame;
+            self.held = Held::new(queued / self.frame, looked);
             Ok(())
         })())
     }
@@ -391,7 +394,12 @@ impl HostOutput for HdaOutput {
         if let Some(result) = self.exchange() {
             result?;
         }
-        Ok(self.queued + self.pending.len() / self.frame)
+        // The ring played on since a look the busy lock put off; what waits
+        // here did not.
+        let left = self
+            .held
+            .left(super::host::fresh_counter(), super::host::COUNTER_HZ);
+        Ok(left + self.pending.len() / self.frame)
     }
 
     fn write(&mut self, pcm: &[u8]) -> Result<(), String> {
@@ -417,16 +425,20 @@ impl HostOutput for HdaOutput {
     }
 }
 
-/// The least time between two takes from the speaker, in milliseconds: the
-/// function asks for a service once 5 ms arrived.
+/// The least time between two takes from the speaker, in milliseconds.
 const TAKE_MILLIS: u64 = 5;
 
 pub(super) struct GuestAudio {
     microphone: Option<Box<HostMicrophone>>,
     router: Router,
     stream: Stream,
+    level: Level,
     /// The corrected count at the last take.
     taken: u64,
+    /// Whether the guest streamed then, and the longest between two takes
+    /// while it did since the last report.
+    streaming: bool,
+    longest: u64,
     /// What the last report said, to say nothing while nothing moves.
     reported: (guest_audio::Counters, GuestCounters),
     guest: GuestCounters,
@@ -453,7 +465,10 @@ impl GuestAudio {
             microphone: (!microphone.is_null()).then(|| unsafe { Box::from_raw(microphone) }),
             router: Router::new(output),
             stream: Stream::default(),
+            level: Level::default(),
             taken: 0,
+            streaming: false,
+            longest: 0,
             reported: Default::default(),
             guest: GuestCounters::default(),
             frames: vec![[0; CHANNELS]; RING_FRAMES],
@@ -475,6 +490,9 @@ impl GuestAudio {
         if stamp.wrapping_sub(self.taken) < millis * TAKE_MILLIS {
             return;
         }
+        if self.streaming {
+            self.longest = self.longest.max(stamp.saturating_sub(self.taken));
+        }
         self.taken = stamp;
         if let Some(microphone) = &mut self.microphone {
             microphone.serve(devices, stamp);
@@ -491,7 +509,16 @@ impl GuestAudio {
         if let Some(line) = self.stream.observe(status.bits) {
             output::arguments(format_args!("{line}"));
         }
-        if status.bits == 0 {
+        if let Some(line) = self
+            .level
+            .observe(status.volume, status.muted, stamp / millis)
+        {
+            output::arguments(format_args!("{line}"));
+        }
+        self.streaming = status.bits != 0;
+        if self.streaming {
+            self.router.prime();
+        } else {
             self.router.idle();
         }
         self.router.play(&self.frames[..taken]);
@@ -508,5 +535,9 @@ impl GuestAudio {
         }
         self.reported = now;
         output::arguments(format_args!("{}", self.router.report(&self.guest)));
+        let gap = core::mem::take(&mut self.longest) / (super::host::COUNTER_HZ / 1000);
+        if let Some(line) = self.router.report_host(gap) {
+            output::arguments(format_args!("{line}"));
+        }
     }
 }

@@ -4,7 +4,7 @@ use super::super::super::credentials::{Credentials, Unlinked, tests as acm};
 use super::*;
 use alloc::{boxed::Box, vec, vec::Vec};
 
-fn blob(bytes: &mut Vec<u8>, value: &[u8]) {
+pub(in super::super) fn blob(bytes: &mut Vec<u8>, value: &[u8]) {
     bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
     bytes.extend_from_slice(value);
     bytes.resize(bytes.len().next_multiple_of(4), 0);
@@ -178,13 +178,13 @@ use crate::sep::transaction::Refusal;
 use alloc::string::String;
 use zeroize::Zeroizing;
 
-const ROOT: [u8; 32] = [1; 32];
+pub(in super::super) const ROOT: [u8; 32] = [1; 32];
 /// Test bags use few iterations; production uses [`ITERATIONS`].
 const TEST_ITERATIONS: u32 = 3 * SLICE + 5;
-const SECRET: &[u8] = b"correct horse 7";
+pub(in super::super) const SECRET: &[u8] = b"correct horse 7";
 
 /// A request message: header `version`, `variant`, then `body`.
-fn request(version: u32, variant: u32, body: &[u8]) -> Vec<u8> {
+pub(in super::super) fn request(version: u32, variant: u32, body: &[u8]) -> Vec<u8> {
     let mut request = message(version, 0, 1, &[]);
     let start = Message::parse(&request).unwrap().body;
     request.truncate(start);
@@ -209,7 +209,7 @@ fn create_body(kind: u32, parent: u32, passcode: &[u8], acm: &[u8], flags: u64) 
     bytes
 }
 
-fn handle_body(handle: i32) -> Vec<u8> {
+pub(in super::super) fn handle_body(handle: i32) -> Vec<u8> {
     let mut bytes = SESSION.to_le_bytes().to_vec();
     bytes.extend_from_slice(&handle.to_le_bytes());
     bytes
@@ -227,7 +227,7 @@ fn load_body(saved: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn counter() -> impl FnMut(&mut [u8]) -> crate::Result<()> {
+pub(in super::super) fn counter() -> impl FnMut(&mut [u8]) -> crate::Result<()> {
     let mut next = 0u8;
     move |bytes: &mut [u8]| {
         for byte in bytes {
@@ -238,16 +238,16 @@ fn counter() -> impl FnMut(&mut [u8]) -> crate::Result<()> {
     }
 }
 
-type TestEntropy = Box<dyn FnMut(&mut [u8]) -> crate::Result<()>>;
+pub(in super::super) type TestEntropy = Box<dyn FnMut(&mut [u8]) -> crate::Result<()>>;
 
-struct Sep {
-    keystore: KeyStore,
-    entropy: TestEntropy,
+pub(in super::super) struct Sep {
+    pub(in super::super) keystore: KeyStore,
+    pub(in super::super) entropy: TestEntropy,
     credentials: Credentials,
 }
 
 impl Sep {
-    fn new(root: [u8; 32]) -> Self {
+    pub(in super::super) fn new(root: [u8; 32]) -> Self {
         Self {
             keystore: KeyStore::with_keybag_iterations(Zeroizing::new(root), TEST_ITERATIONS),
             entropy: Box::new(counter()),
@@ -257,7 +257,7 @@ impl Sep {
 
     /// Send `command` with `body` in header `version`; the reply's fields
     /// after header and variant, or the refusal.
-    fn ask(
+    pub(in super::super) fn ask(
         &mut self,
         version: u32,
         command: u8,
@@ -286,7 +286,7 @@ impl Sep {
         Ok(buffers.output[start..].to_vec())
     }
 
-    fn create(&mut self, version: u32, passcode: &[u8]) -> i32 {
+    pub(in super::super) fn create(&mut self, version: u32, passcode: &[u8]) -> i32 {
         let fields = self
             .ask(
                 version,
@@ -301,7 +301,7 @@ impl Sep {
         i32::from_le_bytes(fields[..4].try_into().unwrap())
     }
 
-    fn save(&mut self, version: u32, handle: i32) -> Vec<u8> {
+    pub(in super::super) fn save(&mut self, version: u32, handle: i32) -> Vec<u8> {
         let fields = self.ask(version, COPY, 1, &copy_body(handle)).unwrap();
         let length = u32::from_le_bytes(fields[..4].try_into().unwrap()) as usize;
         assert_eq!(length, BLOB_BYTES);
@@ -309,7 +309,7 @@ impl Sep {
         fields[4..4 + length].to_vec()
     }
 
-    fn load(&mut self, saved: &[u8]) -> Result<i32, Refusal> {
+    pub(in super::super) fn load(&mut self, saved: &[u8]) -> Result<i32, Refusal> {
         let fields = self.ask(2, LOAD, 0, &load_body(saved))?;
         assert_eq!(fields.len(), 4);
         Ok(i32::from_le_bytes(fields.try_into().unwrap()))
@@ -321,7 +321,7 @@ impl Sep {
         Ok(fields[4..].to_vec())
     }
 
-    fn notes(&mut self) -> Vec<String> {
+    pub(in super::super) fn notes(&mut self) -> Vec<String> {
         self.keystore.diagnostics().collect()
     }
 
@@ -628,17 +628,21 @@ fn transition_body_with(handle: i32, transition: u32, argument: u64, secret: &[u
 }
 
 /// The session handle of uid 501, as sel 5 forms it.
-const SESSION_BAG: i32 = -501;
+pub(in super::super) const SESSION_BAG: i32 = -501;
 
 impl Sep {
-    fn bind(&mut self, handle: i32) -> Result<(), Refusal> {
+    pub(in super::super) fn bind(&mut self, handle: i32) -> Result<(), Refusal> {
         let fields = self.ask(2, MAKE_SYSTEM, 1, &bind_body(handle, SESSION_BAG, &[], 0))?;
         assert!(fields.is_empty());
         Ok(())
     }
 
     /// Change lock state: (state, flags).
-    fn lock_state(&mut self, operation: u32, secret: &[u8]) -> Result<(u32, u64), Refusal> {
+    pub(in super::super) fn lock_state(
+        &mut self,
+        operation: u32,
+        secret: &[u8],
+    ) -> Result<(u32, u64), Refusal> {
         let fields = self.ask(
             2,
             CHANGE_LOCK_STATE,
@@ -870,7 +874,12 @@ const CHANGE_WORDS: [u32; 3] = [0xff, 0, 0];
 
 impl Sep {
     /// Change secret on `handle`: the reply's generation.
-    fn change(&mut self, handle: i32, old: &[u8], new: &[u8]) -> Result<u32, Refusal> {
+    pub(in super::super) fn change(
+        &mut self,
+        handle: i32,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<u32, Refusal> {
         let fields = self.ask(
             2,
             CHANGE_SECRET,

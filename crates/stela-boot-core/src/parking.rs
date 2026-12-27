@@ -19,6 +19,10 @@ pub enum Idle {
     Mwait { hint: u32 },
     /// HLT with interrupts masked.
     Halt,
+    /// A read of this port with interrupts masked: the deepest state the
+    /// firmware's `_CST` declares by System I/O, which idles an AMD core
+    /// whose other processor idles as deep.
+    IoPort { port: u16 },
 }
 
 /// The CPUID values [`idle`] reads, from the parked processor itself.
@@ -69,12 +73,65 @@ pub fn idle(cpu: IdleCpuid) -> Idle {
     }
 }
 
+/// [`idle`], but `port` in place of HLT where the firmware declares a
+/// System I/O state and the boot admits it. A processor whose CPUID offers
+/// an MWAIT keeps that.
+pub fn idle_by(cpu: IdleCpuid, port: Option<u16>) -> Idle {
+    match (idle(cpu), port) {
+        (Idle::Halt, Some(port)) => Idle::IoPort { port },
+        (idle, _) => idle,
+    }
+}
+
+/// Whether a processor that waits in `parked` since before the firmware's
+/// AML is started once more to wait at `port`: only one that halts, as its
+/// `_CST` was not read then.
+pub fn deepens(parked: Idle, port: Option<u16>) -> bool {
+    parked == Idle::Halt && port.is_some()
+}
+
+/// Stops a parked processor's port reads from becoming a loop at full speed:
+/// a read that enters no idle state (a port the processor does not take, or
+/// an interrupt held pending while masked) returns at once, each time.
+#[derive(Clone, Copy, Debug)]
+pub struct SpinGuard {
+    /// A read shorter than this many TSC ticks did not idle.
+    short: u64,
+    in_a_row: u32,
+}
+
+/// The shortest wait that counts as idling, and the shorter ones in a row
+/// after which a processor halts for good: under a millisecond of reads. An
+/// SMI or NMI ends one wait, never this many at such a rate.
+const SHORT_WAIT_US: u64 = 50;
+const SHORT_WAITS: u32 = 16;
+
+impl SpinGuard {
+    pub fn new(tsc_hz: u64) -> Self {
+        Self {
+            short: (tsc_hz / 1_000_000 * SHORT_WAIT_US).max(1),
+            in_a_row: 0,
+        }
+    }
+
+    /// Count a read that took `ticks`: whether the processor halts from now
+    /// on.
+    pub fn returned(&mut self, ticks: u64) -> bool {
+        self.in_a_row = match ticks < self.short {
+            true => self.in_a_row + 1,
+            false => 0,
+        };
+        self.in_a_row >= SHORT_WAITS
+    }
+}
+
 impl Idle {
     /// The word a parked processor publishes its wait in ([`Self::decode`]).
     pub fn encode(self) -> u32 {
         match self {
             Self::Mwait { hint } => hint & 0xff,
             Self::Halt => HALT,
+            Self::IoPort { port } => IO_PORT | u32::from(port),
         }
     }
 
@@ -83,12 +140,15 @@ impl Idle {
         match word {
             HALT => Some(Self::Halt),
             UNPUBLISHED => None,
+            word if word & IO_PORT != 0 => Some(Self::IoPort { port: word as u16 }),
             hint => Some(Self::Mwait { hint: hint & 0xff }),
         }
     }
 }
 
 const HALT: u32 = 0x100;
+/// Above any port and any other word but [`UNPUBLISHED`].
+const IO_PORT: u32 = 1 << 16;
 /// The word before a processor publishes its wait.
 pub const UNPUBLISHED: u32 = u32::MAX;
 
@@ -112,6 +172,8 @@ pub struct Census {
     pub unused: usize,
     pub mwait: usize,
     pub halted: usize,
+    /// Those that wait in a System I/O state.
+    pub io: usize,
     /// The deepest MWAIT hint a parked processor took.
     pub deepest: Option<u32>,
     /// Processors whose APIC ID the boot processor cannot address.
@@ -128,12 +190,18 @@ impl Census {
                 self.deepest = Some(self.deepest.map_or(hint, |deepest| deepest.max(hint)));
             }
             Idle::Halt => self.halted += 1,
+            Idle::IoPort { .. } => self.io += 1,
         }
+    }
+
+    /// The processors that reached their idle loop.
+    pub fn idling(&self) -> usize {
+        self.mwait + self.halted + self.io
     }
 
     /// The processors that stay in wait-for-SIPI.
     pub fn waiting(&self) -> usize {
-        self.unused - self.mwait - self.halted
+        self.unused - self.idling()
     }
 }
 
@@ -142,12 +210,15 @@ impl fmt::Display for Census {
         write!(
             f,
             "NATIVE PARKED {} of {} unused processors with CR4.MCE set: mwait={}",
-            self.mwait + self.halted,
+            self.idling(),
             self.unused,
             self.mwait,
         )?;
         if let Some(hint) = self.deepest {
             write!(f, " deepest_hint={hint:#x}")?;
+        }
+        if self.io != 0 {
+            write!(f, " io={}", self.io)?;
         }
         write!(f, " hlt={} wait_for_sipi={}", self.halted, self.waiting())?;
         if self.unreachable != 0 {
@@ -354,10 +425,67 @@ mod tests {
             Idle::Halt,
             Idle::Mwait { hint: 0 },
             Idle::Mwait { hint: 0x60 },
+            Idle::IoPort { port: 0x415 },
+            Idle::IoPort { port: 0x100 },
+            Idle::IoPort { port: u16::MAX },
         ] {
             assert_eq!(Idle::decode(idle.encode()), Some(idle));
         }
         assert_eq!(Idle::decode(UNPUBLISHED), None);
+    }
+
+    #[test]
+    fn a_processor_that_would_halt_waits_at_the_port_it_is_given() {
+        let zen5 = IdleCpuid {
+            intel: false,
+            ..intel(3, 0x11)
+        };
+        let port = Idle::IoPort { port: 0x415 };
+        assert_eq!(idle(zen5), Idle::Halt);
+        assert_eq!(idle_by(zen5, None), Idle::Halt);
+        assert_eq!(idle_by(zen5, Some(0x415)), port);
+        // An Intel processor keeps its own deepest MWAIT.
+        assert_eq!(idle_by(intel(3, 0x11), Some(0x415)), idle(intel(3, 0x11)));
+        assert!(deepens(Idle::Halt, Some(0x415)));
+        assert!(!deepens(Idle::Halt, None));
+        assert!(!deepens(Idle::Mwait { hint: 0x60 }, Some(0x415)));
+        assert!(!deepens(port, Some(0x415)));
+    }
+
+    #[test]
+    fn port_reads_that_never_idle_end_in_a_halt() {
+        const HZ: u64 = 2_000_000_000;
+        let us = |us: u64| us * HZ / 1_000_000;
+        let mut guard = SpinGuard::new(HZ);
+        assert!((1..SHORT_WAITS).all(|_| !guard.returned(us(1))));
+        assert!(guard.returned(us(1)));
+        // One real wait starts the count again.
+        let mut guard = SpinGuard::new(HZ);
+        for _ in 0..100 {
+            assert!((1..SHORT_WAITS).all(|_| !guard.returned(us(SHORT_WAIT_US) - 1)));
+            assert!(!guard.returned(us(SHORT_WAIT_US)));
+        }
+        // An unknown rate still ends reads that take no time at all.
+        let mut guard = SpinGuard::new(0);
+        assert!((0..SHORT_WAITS).any(|_| guard.returned(0)));
+    }
+
+    #[test]
+    fn the_census_counts_the_processors_in_an_io_state() {
+        let mut census = Census {
+            unused: 8,
+            ..Census::default()
+        };
+        for _ in 0..7 {
+            census.parked(Idle::IoPort { port: 0x415 });
+        }
+        census.parked(Idle::Halt);
+        assert_eq!((census.idling(), census.waiting()), (8, 0));
+        assert_eq!(
+            format!("{census}"),
+            "NATIVE PARKED 8 of 8 unused processors with CR4.MCE set: mwait=0 io=7 hlt=1 \
+             wait_for_sipi=0"
+        );
     }
 
     #[test]

@@ -205,3 +205,81 @@ fn the_guest_s_frames_reach_the_owner() {
     );
     assert_eq!(d.audio_take(&mut out), 0);
 }
+
+/// Sound nobody took for 20 ms asks for a host service, once each time, so
+/// a board whose processors are all busy does not leave it to the next
+/// unasked turn. Less, or no speaker, asks for none.
+#[test]
+fn sound_that_waits_asks_for_a_host_service() {
+    let mut d = cabled(UsbCables {
+        audio: true,
+        ..UsbCables::default()
+    });
+    let speaker = the_speaker(&mut d);
+    transfer(speaker, setup(0, SET_ADDRESS, 6, 0, 0), &[]).unwrap();
+    transfer(speaker, setup(0, SET_CONFIGURATION, 1, 0, 0), &[]).unwrap();
+    transfer(speaker, setup(0x01, SET_INTERFACE, 1, 1, 0), &[]).unwrap();
+    let send = |d: &mut AppleDevices| {
+        let mut packet = vec![0; 48 * 4];
+        the_speaker(d).packet(1, Token::Out, &mut packet).unwrap();
+    };
+    d.take_host_service();
+    for _ in 0..19 {
+        send(&mut d);
+        assert!(!d.take_host_service());
+    }
+    send(&mut d);
+    assert!(d.take_host_service());
+    assert!(!d.take_host_service());
+    // Taken, the count starts again.
+    d.audio_take(&mut [[0; 2]; 20 * 48]);
+    send(&mut d);
+    assert!(!d.take_host_service());
+    assert!(!cabled(UsbCables::default()).take_host_service());
+}
+
+/// The boot's keyboard has a Consumer Control interface: it takes no hub
+/// port, and a volume key and a brightness tap reach its endpoint through
+/// the cabled hub's function. A board cabled without it refuses the tap.
+#[test]
+fn consumer_control_is_on_the_keyboard_s_own_port() {
+    let mut d = cabled(UsbCables {
+        consumer_control: true,
+        ..UsbCables::default()
+    });
+    assert!(!d.usb_diagnostics()[0].contains("media_keys"));
+    let ports = &mut d.usb_masters[0].peripheral.as_mut().unwrap().ports;
+    assert_eq!(ports.count(), 1);
+    let (_, _, configuration) = port(ports, 0);
+    assert_eq!(configuration[4], 4);
+    let function = ports.function(0);
+    transfer(function, setup(0, SET_ADDRESS, 5, 0, 0), &[]).unwrap();
+    transfer(function, setup(0, SET_CONFIGURATION, 1, 0, 0), &[]).unwrap();
+    d.input(Input::Key {
+        usage: 0x80,
+        pressed: true,
+    })
+    .unwrap();
+    d.input(Input::Key {
+        usage: 0x80,
+        pressed: false,
+    })
+    .unwrap();
+    d.consumer_tap(0x70).unwrap();
+    let function = d.usb_masters[0]
+        .peripheral
+        .as_mut()
+        .unwrap()
+        .ports
+        .function(0);
+    let mut packet = [0; 8];
+    for expected in [1, 0, 16] {
+        assert_eq!(
+            function.packet(0x85, Token::In, &mut packet),
+            Ok(Reply::Ack(1))
+        );
+        assert_eq!(packet[0], expected);
+    }
+    assert!(d.usb_diagnostics()[0].contains(" media_keys=[reports=4 read=3]"));
+    assert!(cabled(UsbCables::default()).consumer_tap(0x70).is_err());
+}

@@ -1137,8 +1137,10 @@ pub(super) fn run<H: Host>(
                 if idle {
                     super::translations::step();
                 } else if quiet && !super::host_core::takes_pump() {
-                    // Its background preload goes on from EL0, where this
-                    // PE holds no kernel lock, unless a host core serves.
+                    // Its background preload, and the records lookups ask
+                    // for that no waiting PE read, go on from EL0, where
+                    // this PE holds no kernel lock, unless a host core
+                    // serves.
                     super::translations::background();
                 }
                 service.parts.lap(ServiceParts::DISK, host::rdtsc());
@@ -1682,6 +1684,8 @@ pub(super) struct Heartbeat {
     pub(super) pe_counts: Vec<parallel::Counts>,
     /// The host package's energy counter at the last beat (`PES CLOCK`).
     pub(super) package_energy: stela_boot_core::host_clock::PackageEnergy,
+    /// What the processors' waits asked for by the last beat (`PES CSTATES`).
+    pub(super) idle_states: Vec<stela_boot_core::idle_states::Usage>,
     /// The heartbeats in a row that found the package at its power limit
     /// (`stela_boot_core::cpu_balance`), and the integrated GPU's clock as
     /// the cores took the balanced request for it.
@@ -1787,6 +1791,7 @@ impl Heartbeat {
             retired: machine.retired_instructions(),
             pe_counts: parallel::counts(machine),
             package_energy: stela_boot_core::host_clock::PackageEnergy::new(),
+            idle_states: crate::native_idle::usage(),
             held: Default::default(),
             gpu_before_balance: None,
             smis: host::pmu::smi_count(),
@@ -2925,6 +2930,16 @@ impl Heartbeat {
                 ),
                 stela_boot_core::gpu_clock::suffix(gpu_clock, self.gpu_before_balance)
             ));
+            let idle_states = crate::native_idle::usage();
+            if let Some(line) = stela_boot_core::idle_states::pes_cstates(
+                elapsed,
+                &self.idle_states,
+                &idle_states,
+                crate::native_smp::executor::parked_io(),
+            ) {
+                output::arguments(format_args!("{line}"));
+            }
+            self.idle_states = idle_states;
             self.balance_when_held(&pe_clocks, elapsed, tsc_hz, package_milliwatts, gpu_clock);
             output::arguments(format_args!("{fetches}\n"));
             let mut cache = None;

@@ -174,8 +174,8 @@ fn stalled_hz() -> u64 {
 /// The firmware's timers this PC has, before ExitBootServices.
 use core::sync::atomic::AtomicU16;
 
-/// ACPI FADT PM timer 16-bit I/O port, when present (for serializing C2/C3
-/// System I/O exit in `native_idle`, matching Linux's `acpi_idle_do_entry`).
+/// ACPI FADT PM timer 16-bit I/O port, when present (for the dummy read after
+/// a C2/C3 System I/O wait on Intel in `native_idle`, as in Linux's `io_idle`).
 static PM_TIMER_PORT: AtomicU16 = AtomicU16::new(0);
 
 /// The ACPI PM timer port discovered from the FADT, if any.

@@ -9,8 +9,9 @@ use core::{
         x86_64::{__cpuid, __cpuid_count},
     },
     ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
 };
+use stela_boot_core::idle_states::Usage;
 use stela_drivers::platform::acpi::processor::{
     self, Admitted, CState, Cpu, CstError, Declaration, Declared, Enter, Handshake, IdleHistory,
 };
@@ -37,6 +38,14 @@ struct Admission {
     /// `X86_BUG_CLFLUSH_MONITOR`: the monitored line is flushed before
     /// MONITOR arms it.
     flush_monitor: bool,
+    /// An Intel CPU, whose System I/O wait ends with a PM timer read
+    /// ([`wait_with`]).
+    intel: bool,
+    /// The waits by C-state type, C1 first, and the TSC ticks until each
+    /// ended (`PES CSTATES`). Written by this CPU alone, read by the
+    /// heartbeat's.
+    entries: [AtomicU64; 3],
+    ticks: [AtomicU64; 3],
     /// This CPU's last idle intervals ([`wait`]).
     history: core::cell::UnsafeCell<IdleHistory>,
 }
@@ -49,7 +58,7 @@ unsafe impl Sync for Admission {}
 /// The declared processors by APIC ID, published once by [`install`] when
 /// any has states. Without one, a wait halts without asking which CPU it is.
 static PROCESSORS: AtomicPtr<Vec<Processor>> = AtomicPtr::new(ptr::null_mut());
-/// Opt-in (`--io-cstates`) to admit System I/O C2/C3 states.
+/// System I/O C2/C3 states are admitted (`stela_boot_core::idle_states`).
 static ALLOW_IO: AtomicBool = AtomicBool::new(false);
 
 /// The line MONITOR arms. Nothing writes it, so only interrupts end a wait.
@@ -102,6 +111,7 @@ pub(crate) fn capabilities() -> u32 {
 
 /// Install the firmware's idle declaration, or report why idle halts.
 /// This processor's states, and each one it leaves out, are reported.
+/// `allow_io` admits System I/O states (`stela_boot_core::idle_states`).
 pub(crate) fn install(declaration: Option<Declaration>, allow_io: bool) {
     ALLOW_IO.store(allow_io, Ordering::Release);
     let Some(declaration) = declaration else {
@@ -206,7 +216,7 @@ fn describe(state: &Admitted) -> String {
 /// Wait for an interrupt and take it, in the deepest state this CPU
 /// admitted whose target residency fits the wait: `budget_us` microseconds
 /// until its next timer (None when none is due), or less when its last idle
-/// intervals show it is woken sooner ([`IdleHistory::typical_us`]), as
+/// intervals show it is woken sooner ([`processor::choose`]), as
 /// another core's doorbell or a device wakes it before its timer and a deep
 /// state's exit latency would delay each such wake. The budget is read only
 /// when the CPU has states to choose between, as reading a timer can trap to
@@ -243,16 +253,19 @@ impl Ring {
     }
 }
 
-/// Whether every [`wait_with`] on `ring`'s CPU monitors its doorbell, so that
-/// another core's [`Doorbell::ring`] ends it with a store, not an interrupt:
-/// the CPU has a doorbell, and it either admitted no states (a C1 MWAIT on
-/// the doorbell) or admitted MWAIT states alone. Such a wake costs the waker
-/// a store and the sleeper its state's exit, so a waiting PE need not poll
-/// before it halts.
+/// Whether each short [`wait_with`] on `ring`'s CPU monitors its doorbell, so
+/// that another core's [`Doorbell::ring`] ends it with a store, not an
+/// interrupt: the CPU has a doorbell, and it either admitted no states (a C1
+/// MWAIT on the doorbell) or its first is an MWAIT
+/// (`processor::needs_no_poll`). Such a wake costs the waker a store and the
+/// sleeper its state's exit, so a waiting PE need not poll before it halts. A
+/// long wait may take a System I/O state, which no store ends: its doorbell
+/// is not monitored then, so [`Doorbell::ring`] says so and the waker sends
+/// its interrupt.
 pub(crate) fn waits_on_doorbell(ring: Option<Ring>) -> bool {
     ring.is_some_and(|ring| {
         admission(Some(ring.apic))
-            .is_none_or(|admission| processor::waits_with_mwait(&admission.states))
+            .is_none_or(|admission| processor::needs_no_poll(&admission.states))
     })
 }
 
@@ -267,14 +280,13 @@ pub(crate) unsafe fn wait_with(budget_us: impl FnOnce() -> Option<u64>, ring: Op
     let admission = admission(ring.map(|ring| ring.apic));
     let enter = admission.and_then(|admission| {
         // SAFETY: this CPU's own history, interrupts disabled (`Admission`).
-        let typical = unsafe { &*admission.history.get() }.typical_us();
-        let budget = match (budget_us(), typical) {
-            (Some(timer), Some(typical)) => Some(timer.min(typical)),
-            (timer, typical) => timer.or(typical),
-        };
-        let state = processor::select(&admission.states, budget)?;
-        Some((state.enter, admission.flush_monitor))
+        let history = unsafe { &*admission.history.get() };
+        let state = processor::choose(&admission.states, budget_us(), history)?;
+        Some((state, admission))
     });
+    let chosen = enter.map(|(state, _)| state);
+    let intel = enter.is_some_and(|(_, admission)| admission.intel);
+    let enter = enter.map(|(state, admission)| (state.enter, admission.flush_monitor));
     // No admitted state: a C1 MWAIT on the doorbell where the CPU has one,
     // in place of HLT.
     let enter = enter.or_else(|| {
@@ -318,13 +330,15 @@ pub(crate) unsafe fn wait_with(budget_us: impl FnOnce() -> Option<u64>, ring: Op
             }
         }
         Some((Enter::IoPort(port), _)) => {
-            let pm_port = crate::firmware::pm_timer_port();
+            let pm_port = crate::firmware::pm_timer_port().filter(|_| intel);
             // SAFETY: `port` came from this processor's `_CST` System I/O entry.
             // Entered with IF=0, reading the ACPI C-state port enters hardware
             // C2/C3 (e.g. AMD CC6) and wakes on any interrupt event (APIC timer
-            // or IPI). A dummy PM timer read serializes the C-state exit before
-            // `sti; nop; cli` takes the waking interrupt (matching Linux
-            // `acpi_idle_do_entry`).
+            // or IPI), which `sti; nop; cli` then takes; one already pending
+            // ends it at once. On Intel alone a dummy PM timer read follows, as
+            // in Linux's `io_idle`: old chipsets went on for a while before the
+            // processor stopped. Elsewhere it only delays each wake, and
+            // lengthens the interval the next state is chosen by.
             unsafe {
                 let mut _byte: u8;
                 asm!(
@@ -349,13 +363,67 @@ pub(crate) unsafe fn wait_with(budget_us: impl FnOnce() -> Option<u64>, ring: Op
         _ => unsafe { asm!("sti", "hlt", "cli", options(nostack)) },
     }
     if let (Some(admission), Some(began)) = (admission, began) {
+        let ticks = rdtsc().wrapping_sub(began);
+        if let Some(at) = chosen
+            .and_then(|state| usize::try_from(state.kind).ok()?.checked_sub(1))
+            .filter(|&at| at < admission.entries.len())
+        {
+            // This CPU alone writes them.
+            let add = |count: &AtomicU64, by: u64| {
+                count.store(count.load(Ordering::Relaxed) + by, Ordering::Relaxed)
+            };
+            add(&admission.entries[at], 1);
+            add(&admission.ticks[at], ticks);
+        }
         let hz = crate::firmware::tsc_hz();
         if hz != 0 {
-            let us = u128::from(rdtsc().wrapping_sub(began)) * 1_000_000 / u128::from(hz);
+            let us = u128::from(ticks) * 1_000_000 / u128::from(hz);
+            let us = u64::try_from(us).unwrap_or(u64::MAX);
+            let idled = chosen.map_or(us, |state| processor::idled_us(state, us));
             // SAFETY: as above; the interrupt that ended the wait was taken.
-            unsafe { &mut *admission.history.get() }.record(u64::try_from(us).unwrap_or(u64::MAX));
+            unsafe { &mut *admission.history.get() }.record(idled);
         }
     }
+}
+
+/// The port of the deepest state the processor with APIC ID `apic` declares,
+/// where it is an admitted System I/O state: what it waits at when it runs no
+/// PE. Admitted by the calling CPU's CPUID, as the processor runs nothing yet.
+/// None before [`install`].
+pub(crate) fn parking_port(apic: u64) -> Option<u16> {
+    // SAFETY: published once, leaked, never written again.
+    let processors = unsafe { PROCESSORS.load(Ordering::Acquire).as_ref() }?;
+    let apic = u32::try_from(apic).ok()?;
+    let index = processors
+        .binary_search_by_key(&apic, |processor| processor.apic)
+        .ok()?;
+    processor::deepest_io_port(&processor::admit(&processors[index].declared, &cpu()).0)
+}
+
+/// What each processor that waited has asked for since the boot, where System
+/// I/O states are admitted; empty elsewhere.
+pub(crate) fn usage() -> Vec<Usage> {
+    // SAFETY: published once, leaked, never written again.
+    let processors = unsafe { PROCESSORS.load(Ordering::Acquire).as_ref() };
+    let Some(processors) = processors.filter(|_| ALLOW_IO.load(Ordering::Acquire)) else {
+        return Vec::new();
+    };
+    processors
+        .iter()
+        .filter_map(|processor| {
+            // SAFETY: leaked by its CPU, which writes only its atomics and
+            // its history, which this does not read.
+            let admission = unsafe { processor.admission.load(Ordering::Acquire).as_ref() }?;
+            let read = |counts: &[AtomicU64; 3]| {
+                core::array::from_fn(|kind| counts[kind].load(Ordering::Relaxed))
+            };
+            Some(Usage {
+                apic: processor.apic,
+                entries: read(&admission.entries),
+                ticks: read(&admission.ticks),
+            })
+        })
+        .collect()
 }
 
 fn rdtsc() -> u64 {
@@ -385,6 +453,9 @@ fn admission(apic: Option<u32>) -> Option<&'static Admission> {
     let admission = Box::leak(Box::new(Admission {
         states: processor::admit(&processor.declared, &cpu).0,
         flush_monitor: cpu.intel && (leaf >> 8) & 0xf == 6 && matches!(model, 0x1d | 0x2e | 0x2f),
+        intel: cpu.intel,
+        entries: [const { AtomicU64::new(0) }; 3],
+        ticks: [const { AtomicU64::new(0) }; 3],
         history: core::cell::UnsafeCell::new(IdleHistory::default()),
     }));
     processor.admission.store(admission, Ordering::Release);

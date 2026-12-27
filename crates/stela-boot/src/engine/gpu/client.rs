@@ -1939,12 +1939,17 @@ pub(super) fn query<T>(
 /// index; zero before it read them.
 static MEMORY_BYTES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// The compute units [`remember_memory`] read of each bound GPU, by index;
+/// zero before it read them, or where the driver is not asked.
+static COMPUTE_UNITS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
 /// Asks the kernel driver of the bound GPU at `index` for its device memory
-/// once, before the GPU's first work, for [`vram_bytes`], and answers what
+/// and compute units once, before the GPU's first work, for [`vram_bytes`]
+/// and [`compute_units`], and answers what
 /// the driver says of itself and the chip for the boot log's summary of the
 /// GPU: its DRM version, which the build read from the driver's source,
 /// then its stack's own description
-/// ([`stela_drivers::gpu::stack::Kernel::describe`]). Both queries are
+/// ([`stela_drivers::gpu::stack::Kernel::describe`]). The queries are
 /// asked on one render file; the version needs none.
 pub(super) fn remember_memory(index: u32, stack: &GpuStack) -> alloc::string::String {
     let mut facts = stack
@@ -1963,6 +1968,14 @@ pub(super) fn remember_memory(index: u32, stack: &GpuStack) -> alloc::string::St
         && let Some(kept) = MEMORY_BYTES.get(index as usize)
     {
         kept.store(bytes, Ordering::Relaxed);
+    }
+    if let Some(units) = stack
+        .kernel
+        .compute_units
+        .and_then(|compute_units| compute_units(&mut control))
+        && let Some(kept) = COMPUTE_UNITS.get(index as usize)
+    {
+        kept.store(units, Ordering::Relaxed);
     }
     if let Some(described) = stack
         .kernel
@@ -1990,6 +2003,15 @@ pub(in crate::engine) fn vram_bytes(service: u32) -> Option<u64> {
         .get(index)
         .map(|kept| kept.load(Ordering::Relaxed))
         .filter(|&bytes| bytes != 0)
+}
+
+/// The compute units of the bound GPU at `index`, as its service's open read
+/// them: no file of the GPU is opened for them ([`vram_bytes`]).
+pub(super) fn compute_units(index: usize) -> Option<u32> {
+    COMPUTE_UNITS
+        .get(index)
+        .map(|kept| kept.load(Ordering::Relaxed))
+        .filter(|&units| units != 0)
 }
 
 /// A kernel driver's watch for resets on a file of its own, made before a
@@ -2025,6 +2047,49 @@ impl ResetWatch {
     pub(super) fn state(&self) -> Option<ResetState> {
         (self.reset.state)(&mut device_control(self.fd), self.context)
     }
+}
+
+/// A served GPU's reset watch and its driver's sensor query
+/// ([`stela_drivers::gpu::stack::Kernel::sensors`]), by the GPU's index,
+/// leaked for the boot; null for none, or once the driver refused it.
+static SENSORS: [AtomicPtr<Sensors>; 8] = [const { AtomicPtr::new(ptr::null_mut()) }; 8];
+
+struct Sensors {
+    watch: ResetWatch,
+    ask: fn(stela_drivers::gpu::stack::Control) -> Option<alloc::string::String>,
+}
+
+/// Keeps `watch`'s open file for [`sensors`] of the GPU at `index`: a file
+/// opened for each reading would close again, and amdgpu's close may wait
+/// without end ([`vram_bytes`]).
+pub(super) fn keep_sensors(
+    index: usize,
+    watch: ResetWatch,
+    ask: fn(stela_drivers::gpu::stack::Control) -> Option<alloc::string::String>,
+) {
+    if let Some(slot) = SENSORS.get(index) {
+        slot.store(
+            Box::into_raw(Box::new(Sensors { watch, ask })),
+            Ordering::Release,
+        );
+    }
+}
+
+/// What the kernel driver of the GPU at `index` reads of its clocks, load,
+/// power and temperature. Not asked while the driver resets the GPU or
+/// after it did, nor again once it refused every sensor.
+pub(super) fn sensors(index: usize) -> Option<alloc::string::String> {
+    let slot = SENSORS.get(index)?;
+    // SAFETY: null, or leaked by `keep_sensors`.
+    let kept = unsafe { slot.load(Ordering::Acquire).as_ref() }?;
+    if kept.watch.state() != Some(ResetState::Running) {
+        return None;
+    }
+    let read = (kept.ask)(&mut device_control(kept.watch.fd));
+    if read.is_none() {
+        slot.store(ptr::null_mut(), Ordering::Release);
+    }
+    read
 }
 
 /// The device-control calls on `fd`, as a stack's queries make them.

@@ -1056,9 +1056,11 @@ impl Credentials {
         let (satisfied, requirement) = match policy {
             policy::Policy::Biometrics => policy::biometrics(version),
             policy::Policy::Watch => policy::watch(),
+            policy::Policy::PraguePrerequisite => policy::prague_prerequisite(),
             _ => policy::device_owner(policy, version, passcode),
         };
-        if satisfied && !request.preflight {
+        // PraguePrerequisite uses no credential, so none is counted.
+        if satisfied && !request.preflight && policy != policy::Policy::PraguePrerequisite {
             self.report(String::from(
                 "credential usage counts are not kept: a PasscodeValidated credential lasts as long as its context",
             ));

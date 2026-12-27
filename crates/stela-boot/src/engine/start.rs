@@ -322,6 +322,7 @@ fn start(handoff: u64) -> Started {
     };
     crate::native_memory::set_gpu_share(
         handoff.gpu_share,
+        handoff.gpu_own,
         handoff.gpu_pages,
         handoff.gpu_pages_held,
         handoff.heap.bytes,
@@ -572,7 +573,13 @@ fn open_host(
         mmio: native_mmio,
         remappers,
         work: kernel_work,
-    } = start_platform(handoff, &mut host_owner, options, native_processors);
+    } = start_platform(
+        handoff,
+        &mut host_owner,
+        options,
+        native_processors,
+        host_firmware.as_deref(),
+    );
     balance_amd_laptop(options, host_firmware.as_deref());
     ask_for_speed();
     // The signing service is asked only during an install, so a boot that
@@ -2215,6 +2222,9 @@ fn place_devices(
                 network: placement.guest_mac,
                 bluetooth: placement.guest_bluetooth,
                 system_control: options.lid_sleep,
+                // Volume, mute and brightness as an ordinary USB keyboard
+                // sends them.
+                consumer_control: true,
                 trackpad: placement.guest_trackpad,
                 audio: options.audio,
                 // Only with a host microphone attached and ready.
@@ -3145,6 +3155,7 @@ fn start_platform(
     host_owner: &mut host::HostOwner,
     options: &mut Options,
     native_processors: Option<&'static crate::native_smp::firmware::Capture>,
+    firmware: Option<&stela_drivers::firmware::Catalog>,
 ) -> Platform {
     // The owned MMIO permission the host devices' services map through. A
     // host it cannot check is reported, and those services refuse.
@@ -3326,9 +3337,14 @@ fn start_platform(
     }
     static ACPI_PROCESSORS: &str = "reading the processors' idle states through ACPI";
     takeover_part("ACPI processors", &ACPI_PROCESSORS);
+    let deep = stela_boot_core::idle_states::decide(
+        options,
+        stela_boot_core::cpu_balance::named_amd_laptop_of(firmware),
+    );
+    output::arguments(format_args!("{}", deep.line()));
     crate::native_idle::install(
         host_acpi.and_then(|acpi| acpi.processor_idle(crate::native_idle::capabilities())),
-        options.io_cstates,
+        deep.on(),
     );
     super::power::report_smi_sources(handoff.power.as_ref(), handoff.tsc_hz);
     if let (Some(acpi), Some(mmio)) = (host_acpi, native_mmio) {

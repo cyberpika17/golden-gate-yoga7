@@ -11,7 +11,17 @@ use alloc::{format, string::String, vec::Vec};
 use stela_contracts::{refuse, require};
 
 const ARM_IO: &str = "/arm-io";
-const COMPATIBLE: &[u8] = b"gpu,stela\0";
+/// What the gate's node matches. The StelaGPU kext takes the first. The second
+/// is the one name macOS's System Information looks a GPU that is no PCI
+/// device up by (`IOServiceNameMatching("sgx")`, which any of a node's
+/// `compatible` strings answers): without it Graphics/Displays reads "No
+/// information found". No kext of macOS 27.2 matches it: only AppleT8112CLPC
+/// compares a device's type with it, for its own clients, of which StelaGPU
+/// is none. [`crate::devices::hide_agx`] goes by the AGX model's own
+/// `gpu,t...` names.
+/// The node's `device_type` stays its own: under `sgx` System Information
+/// would show an Apple chip's name in place of the GPU's ([`Identity`]).
+const COMPATIBLE: &[u8] = b"gpu,stela\0sgx\0";
 
 const AIC: &str = "/arm-io/aic";
 const PHANDLE: &str = "AAPL,phandle";
@@ -70,7 +80,13 @@ pub fn place_gpu_gate(tree: &mut DeviceTree, index: usize, bytes: u64) -> Result
         .max()
         .map_or(Some(0), |last| last.checked_add(1))
         .ok_or(refuse!("the AIC has no input past its clients'"))?;
+    let phandle = highest_phandle(&tree.root).checked_add(1);
     let mut node = Node::named(&name)?;
+    // System Information skips a GPU whose node has no phandle; the gate
+    // works without one, should the tree leave none.
+    if let Some(phandle) = phandle {
+        node.set_property(PHANDLE, phandle.to_le_bytes().to_vec())?;
+    }
     node.set_property("compatible", COMPATIBLE.to_vec())?;
     node.set_property(INTERRUPT_PARENT, aic.to_le_bytes().to_vec())?;
     node.set_property("interrupts", irq.to_le_bytes().to_vec())?;
@@ -81,6 +97,54 @@ pub fn place_gpu_gate(tree: &mut DeviceTree, index: usize, bytes: u64) -> Result
         .children
         .push(node);
     Ok(Placement { physical, irq })
+}
+
+/// The highest phandle of `node` and its descendants, zero for none.
+fn highest_phandle(node: &Node) -> u32 {
+    node.children
+        .iter()
+        .map(highest_phandle)
+        .chain(word(node, PHANDLE))
+        .max()
+        .unwrap_or(0)
+}
+
+/// What System Information's Graphics/Displays shows of a GPU, read from the
+/// GPU itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// The Metal device's name, exactly: System Information says the GPU
+    /// supports Metal only where a Metal device's name holds this one.
+    pub model: String,
+    /// Its PCI vendor, device and revision.
+    pub vendor: u16,
+    pub device: u16,
+    pub revision: u8,
+    /// Its compute units, where its driver says how many work.
+    pub cores: Option<u32>,
+}
+
+/// Sets GPU `index`'s gate node's properties that System Information reads
+/// to `identity`. The IDs are four bytes each, as a PCI device's in the I/O
+/// Registry.
+pub fn set_identity(tree: &mut DeviceTree, index: usize, identity: &Identity) -> Result<()> {
+    let node = tree
+        .node_mut(&format!("{ARM_IO}/stela-gpu{index}"))
+        .ok_or(refuse!("/arm-io has no stela-gpu{index}", index))?;
+    let mut model = identity.model.replace('\0', "").into_bytes();
+    model.push(0);
+    node.set_property("model", model)?;
+    for (name, id) in [
+        ("vendor-id", u32::from(identity.vendor)),
+        ("device-id", u32::from(identity.device)),
+        ("revision-id", u32::from(identity.revision)),
+    ] {
+        node.set_property(name, id.to_le_bytes().to_vec())?;
+    }
+    if let Some(cores) = identity.cores {
+        node.set_property("gpu-core-count", cores.to_le_bytes().to_vec())?;
+    }
+    Ok(())
 }
 
 /// Collects the AIC inputs of `node` and its descendants whose interrupt
@@ -340,6 +404,78 @@ mod tests {
         assert_eq!(second.physical, first.physical - WINDOW);
         assert_eq!(second.irq, first.irq + 1);
         assert!(tree.node("/arm-io/stela-gpu1").is_some());
+    }
+
+    #[test]
+    fn system_information_finds_each_gate_by_name_and_phandle() {
+        // A phandle deep in the tree, past the AIC's.
+        let mut parent = device("parent", 0, 0x1000);
+        let mut child = Node::named("child").unwrap();
+        child
+            .set_property(PHANDLE, 0x320u32.to_le_bytes().to_vec())
+            .unwrap();
+        parent.children.push(child);
+        let mut tree = tree(vec![parent]);
+        for index in 0..2 {
+            place_gpu_gate(&mut tree, index, WINDOW).unwrap();
+        }
+        crate::devices::hide_agx(&mut tree);
+        for (path, phandle) in [("/arm-io/stela-gpu0", 0x321), ("/arm-io/stela-gpu1", 0x322)] {
+            let node = tree.node(path).unwrap();
+            // The kext's name first, then System Information's.
+            assert_eq!(
+                node.property("compatible").unwrap().value,
+                b"gpu,stela\0sgx\0"
+            );
+            assert_eq!(node.property(PHANDLE).unwrap().as_u32(), Some(phandle));
+            // `sgx` there would put an Apple chip's name on the GPU.
+            assert_eq!(node.property("device_type").unwrap().value, b"stela-gpu\0");
+        }
+    }
+
+    #[test]
+    fn a_tree_without_a_free_phandle_still_has_a_gate() {
+        let mut last = device("last", 0, 0x1000);
+        last.set_property(PHANDLE, u32::MAX.to_le_bytes().to_vec())
+            .unwrap();
+        let mut tree = tree(vec![last]);
+        place_gpu_gate(&mut tree, 0, WINDOW).unwrap();
+        let node = tree.node("/arm-io/stela-gpu0").unwrap();
+        assert!(node.property(PHANDLE).is_none());
+    }
+
+    #[test]
+    fn the_identity_is_the_bytes_system_information_reads() {
+        let mut tree = tree(Vec::new());
+        place_gpu_gate(&mut tree, 0, WINDOW).unwrap();
+        place_gpu_gate(&mut tree, 1, WINDOW).unwrap();
+        let mut identity = Identity {
+            model: "AMD Radeon 860M Graphics".into(),
+            vendor: 0x1002,
+            device: 0x1114,
+            revision: 0xc2,
+            cores: Some(8),
+        };
+        set_identity(&mut tree, 0, &identity).unwrap();
+        identity.cores = None;
+        set_identity(&mut tree, 1, &identity).unwrap();
+        let value = |path: &str, name: &str| tree.property(path, name).map(|p| p.value.clone());
+        for (name, bytes) in [
+            ("model", b"AMD Radeon 860M Graphics\0".as_slice()),
+            ("vendor-id", &[0x02, 0x10, 0, 0]),
+            ("device-id", &[0x14, 0x11, 0, 0]),
+            ("revision-id", &[0xc2, 0, 0, 0]),
+            ("gpu-core-count", &[8, 0, 0, 0]),
+        ] {
+            assert_eq!(
+                value("/arm-io/stela-gpu0", name).as_deref(),
+                Some(bytes),
+                "{name}"
+            );
+        }
+        // A count the driver does not give is left out, not guessed.
+        assert_eq!(value("/arm-io/stela-gpu1", "gpu-core-count"), None);
+        assert!(set_identity(&mut tree, 2, &identity).is_err());
     }
 
     #[test]

@@ -1076,6 +1076,52 @@ fn the_watch_policy_is_never_satisfied_without_a_watch() {
     assert!(credentials.diagnostics().next().is_none());
 }
 
+#[test]
+fn the_prague_prerequisite_is_satisfied_by_any_context_and_grants_nothing() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let mut verify = |handle: &Handle, policy: &[u8], preflight| {
+        ask(
+            &mut credentials,
+            &mut entropy,
+            3,
+            &verify_policy(handle, policy, preflight),
+        )
+    };
+    // Satisfied, and the lone always leaf: type 9, state 2, +8 1, no data.
+    let mut leaf = 1u32.to_le_bytes().to_vec();
+    for word in [9u32, 2, 1, 0] {
+        leaf.extend_from_slice(&word.to_le_bytes());
+    }
+    for preflight in [true, false] {
+        assert_eq!(
+            verify(&handle, b"PraguePrerequisite", preflight),
+            (0, leaf.clone())
+        );
+    }
+    // No credential was made: the device owner is as unproven as before.
+    assert_eq!(
+        verify(&handle, b"DeviceOwnerAuthentication", false),
+        (0, device_owner_reply(1, 0xdd))
+    );
+    // Contexts that do not exist, and the neighbouring policies, refuse.
+    for other in [[0; 16], [0xff; 16], [0x5a; 16]] {
+        assert_ne!(verify(&other, b"PraguePrerequisite", false).0, 0);
+    }
+    assert!(credentials.diagnostics().next().is_none());
+    for policy in [&b"Prague"[..], b"PraguePIN", b"PraguePrerequisites"] {
+        let bytes = command_bytes(3, 0, 2, &verify_policy(&handle, policy, false));
+        let sent = frame(PAYLOAD, bytes.len());
+        let mut buffers = Buffers {
+            input: bytes,
+            output: Vec::new(),
+        };
+        let refusal = request(sent, &mut buffers, &mut credentials, &mut counter()).unwrap_err();
+        assert!(refusal.reason.what().contains("does not model this policy"));
+    }
+}
+
 /// ContextSetData (40): the handle, the type, the data's length, the data
 /// and a parameter count of 0.
 fn set_data(handle: &Handle, kind: u32, data: &[u8]) -> Vec<u8> {

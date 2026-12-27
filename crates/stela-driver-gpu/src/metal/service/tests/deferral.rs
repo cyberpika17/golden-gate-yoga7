@@ -651,6 +651,7 @@ fn small_share() -> Option<crate::metal::device::share::ShareState> {
     Some(crate::metal::device::share::ShareState {
         held: 400 << 20,
         limit: 1024 << 20,
+        own: 0,
     })
 }
 

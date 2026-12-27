@@ -118,6 +118,8 @@ pub struct Gpu {
     pub pci: PciBusInfo,
     /// The kernel driver's identifier of the chip.
     pub chip: u32,
+    /// Its PCI revision, by which AMD's names go.
+    pub revision: u8,
     pub attachment: Attachment,
 }
 
@@ -162,7 +164,26 @@ fn device<B: Backend, C: Compiler>(
     ))?;
     let platform =
         (admission.admit)(identity, gpu.chip, gpu.attachment).map_err(OpenError::Refused)?;
-    Ok(Device::new(backend, compiler, &platform)?)
+    let name = market_name(identity, gpu.revision);
+    let mut device = Device::new(backend, compiler, &platform)?;
+    if let Some(name) = name {
+        device.set_name(name);
+    }
+    Ok(device)
+}
+
+/// The name macOS is given of an AMD GPU ("AMD Radeon 860M Graphics") in
+/// place of the Vulkan driver's. RADV takes a GPU's name from libdrm's
+/// table, a file the image does not hold (`compat/mesa/drm.c`), and calls
+/// every GPU the same with its chip's code name behind ("AMD Radeon Graphics
+/// (RADV KRACKAN1)"). `None` leaves the driver's own name: for an AMD GPU no
+/// table names, and for NVK's and ANV's, which name each GPU themselves.
+fn market_name(identity: &Identity, revision: u8) -> Option<String> {
+    let vendor = crate::Vendor::from_pci(u16::try_from(identity.vendor_id).ok()?);
+    if vendor != crate::Vendor::Amd {
+        return None;
+    }
+    crate::names::market_name(vendor, u16::try_from(identity.device_id).ok()?, revision)
 }
 
 /// What the Vulkan driver reports of `physical`, for the boot log:
@@ -455,6 +476,7 @@ mod tests {
                 function: 0,
             },
             chip: chipset.into(),
+            revision: 0xa1,
             attachment: Attachment {
                 link: PcieLink {
                     speed: 4,
@@ -481,6 +503,9 @@ mod tests {
         assert_eq!(capabilities.architecture, CHIPS[0].name);
         assert!(capabilities.removable);
         assert_eq!(capabilities.location_number, 2);
+        // NVK's own name for its GPU stays.
+        let name = MockBackend::new().physical.unwrap().identity.device_name;
+        assert_eq!(service.device().capabilities().name, name);
     }
 
     /// A stack's admission is what serves its GPU: RADV's integrated
@@ -506,6 +531,7 @@ mod tests {
         let mut service = serve_on(radv(), &raphael).unwrap();
         let capabilities = service.device().capabilities();
         assert_eq!(capabilities.architecture, "GC_10_3_6");
+        assert_eq!(capabilities.name, "AMD Radeon Graphics");
         assert_eq!(capabilities.location, DeviceLocation::BuiltIn);
         assert_eq!(capabilities.max_transfer_rate, 0);
         let mut on_nvidia = raphael;
@@ -549,8 +575,10 @@ mod tests {
                 discovered_integrated: None,
                 chip: crate::xe::query::chip,
                 memory_bytes: crate::xe::query::memory_bytes,
+                compute_units: None,
                 reset: None,
                 describe: None,
+                sensors: None,
                 version: None,
                 reads_rom: true,
                 unloads_on_boot_cpu: false,
@@ -612,6 +640,79 @@ mod tests {
                 nvidia::Refusal::NotNvk(DriverId::MesaRadv)
             )))
         );
+    }
+
+    #[test]
+    fn an_amd_gpu_has_its_market_name_and_others_their_drivers() {
+        let mut backend = MockBackend::new();
+        let identity = &mut backend.physical.as_mut().unwrap().identity;
+        identity.device_name = "AMD Radeon Graphics (RADV KRACKAN1)".into();
+        identity.vendor_id = 0x1002;
+        identity.device_id = 0x1114;
+        assert_eq!(
+            market_name(identity, 0xc2).as_deref(),
+            Some("AMD Radeon 860M Graphics")
+        );
+        // The same device at another revision is another product.
+        assert_eq!(
+            market_name(identity, 0xc3).as_deref(),
+            Some("AMD Radeon 840M Graphics")
+        );
+        // One no table names keeps the driver's name.
+        identity.device_id = 0xfffe;
+        assert_eq!(market_name(identity, 0), None);
+        // An RTX 5080: NVK names it.
+        identity.vendor_id = 0x10de;
+        identity.device_id = 0x2c02;
+        assert_eq!(market_name(identity, 0xa1), None);
+    }
+
+    /// The name reaches the device macOS is given, not only the log. The
+    /// stack here is AMD's with every port left out, so any build runs this.
+    #[test]
+    fn an_amd_gpus_device_is_given_its_market_name() {
+        static AMD: GpuStack = GpuStack {
+            vendor: crate::Vendor::Amd,
+            kernel: crate::stack::Kernel {
+                driver: "amdgpu",
+                admits: |_| Ok(()),
+                registers: |_| 0,
+                aperture: None,
+                takeover: |_| crate::cold::Takeover::Claim,
+                keeps_picture: |_| false,
+                dma_bits: |_| 44,
+                integrated: |_| true,
+                probed_integrated: None,
+                discovered_integrated: None,
+                chip: |_| None,
+                memory_bytes: |_| None,
+                compute_units: None,
+                reset: None,
+                describe: None,
+                sensors: None,
+                version: None,
+                reads_rom: true,
+                unloads_on_boot_cpu: false,
+                pages_bounded: false,
+            },
+            metal: Some(Admission {
+                admit: |_, _, attachment| Ok(CHIPS[0].platform(attachment)),
+            }),
+        };
+        let served = |revision| {
+            let mut backend = MockBackend::new();
+            let identity = &mut backend.physical.as_mut().unwrap().identity;
+            identity.device_name = "AMD Radeon Graphics (RADV KRACKAN1)".into();
+            identity.vendor_id = 0x1002;
+            identity.device_id = if revision == 0 { 0xfffe } else { 0x1114 };
+            let mut amd = gpu(0);
+            amd.stack = &AMD;
+            amd.revision = revision;
+            let mut service = serve_on(backend, &amd).unwrap();
+            service.device().capabilities().name.clone()
+        };
+        assert_eq!(served(0xc2), "AMD Radeon 860M Graphics");
+        assert_eq!(served(0), "AMD Radeon Graphics (RADV KRACKAN1)");
     }
 
     #[test]

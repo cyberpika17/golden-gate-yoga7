@@ -131,10 +131,16 @@ const AMD_LAPTOPS: [(&[u8], &[u8], &str); 1] =
 /// its cores take the balanced AMD request: one of [`AMD_LAPTOPS`], unless
 /// `--no-cpu-balanced` or `--laptop off` keeps full speed.
 pub fn amd_laptop(options: &System, vendor: &[u8], product: &[u8]) -> Option<&'static str> {
-    use crate::host_identity::smbios_text;
     if options.no_cpu_balanced || options.laptop() == Laptop::Off {
         return None;
     }
+    named_amd_laptop(vendor, product)
+}
+
+/// The name of the PC with this SMBIOS system `vendor` and `product` when it
+/// is one of [`AMD_LAPTOPS`], whatever the options say.
+fn named_amd_laptop(vendor: &[u8], product: &[u8]) -> Option<&'static str> {
+    use crate::host_identity::smbios_text;
     let (vendor, product) = (smbios_text(vendor)?, smbios_text(product)?);
     AMD_LAPTOPS
         .iter()
@@ -148,12 +154,29 @@ pub fn amd_laptop_of(
     options: &System,
     firmware: Option<&stela_drivers::firmware::Catalog>,
 ) -> Option<&'static str> {
+    with_identity(firmware, |vendor, product| {
+        amd_laptop(options, vendor, product)
+    })
+}
+
+/// [`named_amd_laptop`] for the PC whose SMBIOS `firmware` holds, for the
+/// other defaults that PC takes ([`crate::idle_states::decide`]).
+pub fn named_amd_laptop_of(
+    firmware: Option<&stela_drivers::firmware::Catalog>,
+) -> Option<&'static str> {
+    with_identity(firmware, named_amd_laptop)
+}
+
+/// `name` of the system vendor and product name in the SMBIOS `firmware`
+/// holds; none where it was not captured or lacks either.
+fn with_identity(
+    firmware: Option<&stela_drivers::firmware::Catalog>,
+    name: impl FnOnce(&[u8], &[u8]) -> Option<&'static str>,
+) -> Option<&'static str> {
     use stela_drivers::firmware::smbios::{self, Observation};
     let identity = smbios::load(firmware?).ok()?.identity;
     match (identity.system_vendor, identity.product_name) {
-        (Observation::Value(vendor), Observation::Value(product)) => {
-            amd_laptop(options, vendor, product)
-        }
+        (Observation::Value(vendor), Observation::Value(product)) => name(vendor, product),
         _ => None,
     }
 }
@@ -322,6 +345,13 @@ mod tests {
         );
         assert_eq!(found("LENOVO", "82QQ"), None);
         assert_eq!(amd_laptop_of(&options, None), None, "no captured SMBIOS");
+        let named = |vendor, product| named_amd_laptop_of(Some(&catalog(vendor, product)));
+        assert_eq!(
+            named("LENOVO", "83JR"),
+            Some("Lenovo Yoga 7 2-in-1 14AKP10")
+        );
+        assert_eq!(named("LENOVO", "82QQ"), None);
+        assert_eq!(named_amd_laptop_of(None), None, "no captured SMBIOS");
     }
 
     #[test]

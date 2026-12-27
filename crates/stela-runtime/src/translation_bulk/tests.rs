@@ -220,6 +220,8 @@ struct Sim {
     order: alloc::sync::Arc<LayoutOrder>,
     cursor: usize,
     latency: u64,
+    /// The records in flight from which none is read ahead of a lookup.
+    ahead: usize,
     /// Records decoded from the preload's memory, and read from the stick.
     from_memory: u64,
     from_stick: u64,
@@ -259,6 +261,7 @@ impl Sim {
             launch: VecDeque::new(),
             cursor: 0,
             latency: 0,
+            ahead: MAX_FLIGHTS,
             from_memory: 0,
             from_stick: 0,
         }
@@ -386,6 +389,9 @@ impl Sim {
                 self.launch.extend(after);
             }
             return Some(wanted);
+        }
+        if self.flights.len() >= self.ahead {
+            return None;
         }
         while let Some((segment, index)) = self.launch.pop_front() {
             let key = self.segments[segment].key_at(index as usize);
@@ -1373,4 +1379,174 @@ fn staged_writes_split_to_max_transfer_pace_on_room_and_reset_on_error() {
     );
     assert_eq!(&device.image[1024..3072], &payload[..2048]);
     assert_eq!(&device.image[4096..4096 + 3072], &payload[2048..]);
+}
+
+/// The microSD card of the Yoga 7 in its USB reader (2026-12-26): 1.75 ms a
+/// command, one at a time, whatever the queue in front of it takes.
+fn yoga_card(image: Vec<u8>, transport: Transport) -> Stick {
+    let mut stick = Stick::new(image, 1);
+    stick.cost = (1_750, 1_750);
+    stick.identity.transport = transport;
+    stick
+}
+
+/// What lookups' records waited beside a merge, from the lookup that asked
+/// to the record's arrival, in microseconds, and the merge's reads.
+#[derive(Debug)]
+struct Beside {
+    mean: u64,
+    p99: u64,
+    merged: u64,
+}
+
+/// A merge that always has reads left beside a lookup of a new record every
+/// `apart` microseconds for `keys`' count, the store stepped every `every`
+/// as the boot does (the reader, then the merge's reads). `transport` tells
+/// the policy what the card is.
+fn beside_a_merge(transport: Transport, records: u32, apart: u64, every: u64) -> Beside {
+    let translator = Digest::of(TRANSLATOR);
+    let bytes = segment(translator, records);
+    let stick = yoga_card(image(&bytes), transport);
+    let file_bytes = stick.image.len() as u64;
+    let mut sim = Sim::new(translator, &bytes, stick, None, 0);
+    // Reads ahead are the other test's.
+    sim.ahead = 0;
+    let (mut merge, mut reads) = (MergeReads::default(), pack::FileReads::default());
+    let keys = layout_keys(&translator, &bytes);
+    let mut waiting: Vec<(Digest, u64)> = Vec::new();
+    let mut waits = Vec::new();
+    let mut asked_at = 0;
+    let (mut next, mut left) = (0, 0u64);
+    while waits.len() < keys.len() {
+        let now = sim.stick.now;
+        assert!(now < 600_000_000, "{} of {}", waits.len(), keys.len());
+        // The page is looked up again while its record is on its way.
+        waiting.retain(|&(key, since)| {
+            let found = matches!(sim.lookup(&key), Looked::Found(_));
+            if found {
+                waits.push(now - since);
+            }
+            !found
+        });
+        if next < keys.len() && now >= next as u64 * apart {
+            assert!(matches!(sim.lookup(&keys[next]), Looked::Awaited));
+            waiting.push((keys[next], now));
+            asked_at = now.max(1);
+            next += 1;
+        }
+        while left < reads.reads + 64 {
+            let at = left * 7919 * u64::from(BLOCK) % (file_bytes - u64::from(BLOCK));
+            reads.ask(at, 512);
+            left += 1;
+        }
+        sim.step();
+        let asked = asked_lately(now, asked_at, 1_000_000);
+        merge.step(&mut sim.stick, &sim.extents, None, asked, &mut reads);
+        sim.stick.now += every;
+    }
+    waits.sort_unstable();
+    Beside {
+        mean: waits.iter().sum::<u64>() / waits.len() as u64,
+        p99: waits[waits.len() * 99 / 100],
+        merged: reads.reads * 1_000_000 / sim.stick.now,
+    }
+}
+
+/// On a card that serves one command at a time a lookup's record waits
+/// behind a few merge reads, not the full depth of the queue before it,
+/// and the merge goes on.
+#[test]
+fn a_merge_does_not_bury_a_lookup_s_read_on_a_card_that_serves_one_at_a_time() {
+    for every in [250, 5_000] {
+        // The same card, taken for a disk with a queue and for what it is.
+        let before = beside_a_merge(Transport::Nvme, 300, 30_000, every);
+        let after = beside_a_merge(Transport::Usb, 300, 30_000, every);
+        eprintln!("MERGE a step every {every} us: before {before:?}, after {after:?}");
+        assert!(before.mean > 20_000, "the log's 21.8 ms: {before:?}");
+        assert!(after.mean * 2 < before.mean, "{after:?} {before:?}");
+        assert!(after.p99 * 3 < before.p99 * 2, "{after:?} {before:?}");
+        // The card stays the bound of what the merge reads.
+        assert!(
+            after.merged * 10 > before.merged * 9,
+            "{after:?} {before:?}"
+        );
+    }
+    // Processors that step it seldom cost the merge depth, never its end:
+    // a step still starts as many reads as it may keep.
+    let seldom = beside_a_merge(Transport::Usb, 100, 60_000, 20_000);
+    eprintln!("MERGE a step every 20 ms: after {seldom:?}");
+    assert!(seldom.merged >= 150, "{seldom:?}");
+}
+
+/// Records read ahead stop at a few in flight on such a card, so a lookup's
+/// read is among the next it serves; the full depth stays for lookups.
+#[test]
+fn reads_ahead_leave_a_card_that_serves_one_at_a_time_to_lookups() {
+    let translator = Digest::of(TRANSLATOR);
+    let bytes = segment(translator, 2000);
+    let keys = layout_keys(&translator, &bytes);
+    let run = |transport| {
+        let mut sim = Sim::new(
+            translator,
+            &bytes,
+            yoga_card(image(&bytes), transport),
+            None,
+            0,
+        );
+        sim.ahead = ahead_reads(&sim.stick);
+        let mut waits = Vec::new();
+        // Lookups of what the reads ahead, in layout order, come to last.
+        for key in keys.iter().rev().take(40) {
+            sim.run_until(sim.stick.now + 50_000, 250);
+            let asked = sim.stick.now;
+            if matches!(sim.lookup(key), Looked::Found(_)) {
+                continue;
+            }
+            while !matches!(sim.lookup(key), Looked::Found(_)) {
+                sim.run_until(sim.stick.now + 250, 250);
+            }
+            waits.push(sim.stick.now - asked);
+        }
+        assert!(!waits.is_empty() && sim.store.counters.read_ahead > 0);
+        waits.iter().sum::<u64>() / waits.len() as u64
+    };
+    let (before, after) = (run(Transport::Nvme), run(Transport::Usb));
+    eprintln!("AHEAD a lookup's record among reads ahead: before {before} us, after {after} us");
+    assert!(after * 2 < before, "{after} {before}");
+}
+
+#[test]
+fn reads_keep_their_depth_but_on_a_card_that_serves_one_at_a_time_while_lookups_ask() {
+    let card = |transport| yoga_card(vec![0; 4096], transport);
+    for transport in [Transport::Nvme, Transport::Ahci, Transport::VirtioBlk] {
+        let disk = card(transport);
+        assert_eq!(merge_reads(&disk, true), MAX_FLIGHTS);
+        assert_eq!(merge_reads(&disk, false), MAX_FLIGHTS);
+        assert_eq!(ahead_reads(&disk), MAX_FLIGHTS);
+    }
+    for transport in [Transport::Usb, Transport::SdMmc] {
+        let disk = card(transport);
+        assert_eq!(merge_reads(&disk, true), SERIAL_READS);
+        assert_eq!(merge_reads(&disk, false), MAX_FLIGHTS);
+        assert_eq!(ahead_reads(&disk), SERIAL_READS);
+    }
+}
+
+#[test]
+fn a_busy_processor_steps_the_reader_only_while_lookups_ask_and_nobody_else_does() {
+    const HZ: u64 = 24_000_000;
+    let us = |micros: u64| micros * (HZ / 1_000_000);
+    let now = us(10_000_000);
+    // Never asked, asked just now, a moment ahead on another processor, and
+    // long ago.
+    assert!(!asked_lately(now, 0, HZ));
+    assert!(asked_lately(now, now, HZ) && asked_lately(now, now + 5, HZ));
+    assert!(asked_lately(now, now - us(ASKED_MICROS) + 1, HZ));
+    assert!(!asked_lately(now, now - us(ASKED_MICROS), HZ));
+    let asked = now - us(100);
+    assert!(!reader_due(now, asked, now, HZ));
+    assert!(!reader_due(now, asked, now - us(UNSTEPPED_MICROS) + 1, HZ));
+    assert!(!reader_due(now, asked, now + 5, HZ));
+    assert!(reader_due(now, asked, now - us(UNSTEPPED_MICROS), HZ));
+    assert!(!reader_due(now, 0, 0, HZ));
 }

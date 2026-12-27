@@ -54,6 +54,7 @@
 //! [`FAILURE`], Stela's choice of generic failure: the AP sign-extends
 //! 0xff to -1, then maps it to IOReturn 0xe00002bc (0x2d3a324, table
 //! 0x725990). No sepOS-specific authorization error is invented.
+mod bag_key;
 mod dictionary;
 mod keybag;
 mod reference_key;
@@ -92,11 +93,13 @@ pub const FAILURE: u8 = 0xff;
 /// Whether `command`'s request can carry a passcode or another secret:
 /// create (0x01), change lock state (0x04), change secret (0x07), make
 /// system (0x0d), the escrow stash (0x13, 0x14), device state transition
-/// (0x18) and verify (0x21). Observation records only their lengths.
+/// (0x18) and verify (0x21); or data to encrypt under a keybag key, a
+/// keychain item's key among it (perform operation, 0x22). Observation
+/// records only their lengths.
 pub fn carries_secret(command: u8) -> bool {
     matches!(
         command,
-        0x01 | 0x04 | 0x07 | 0x0d | 0x13 | 0x14 | 0x18 | 0x21
+        0x01 | 0x04 | 0x07 | 0x0d | 0x13 | 0x14 | 0x18 | 0x21 | 0x22
     )
 }
 
@@ -182,6 +185,13 @@ fn keybag_refusal(frame: Frame, reason: stela_contracts::Refusal) -> Refusal {
     Refusal::answered(reason, Answer::frame(answer))
 }
 
+/// A refused keybag-key operation's answer, with the status it names.
+fn bag_key_refusal(frame: Frame, refused: bag_key::Refused) -> Refusal {
+    let mut answer = failure(frame);
+    answer.parameter = refused.status;
+    Refusal::answered(refused.reason, Answer::frame(answer))
+}
+
 /// The environment the kernel set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Environment {
@@ -205,6 +215,8 @@ pub struct KeyStore {
     /// Whether the unmodeled lock states were reported.
     state_reported: bool,
     keybags: Option<keybag::Keybags>,
+    /// Statements about keybag keys already made this boot.
+    bag_key_notes: Vec<&'static str>,
     /// The request whose passcode derivation is running.
     deferred: Option<Deferred>,
 }
@@ -473,6 +485,34 @@ impl KeyStore {
         payload.input(&mut bytes).map_err(refuse)?;
         let message = Message::parse(&bytes).map_err(refuse)?;
         let mut fields = message.fields();
+        if command == system_key::PERFORM_OPERATION
+            && let Some(request) = bag_key::Request::of(message.variant(), &mut message.fields())
+            && let Some(keybags) = self.keybags.as_ref()
+        {
+            let diagnostics = &mut self.diagnostics;
+            let result = match request.perform(keybags, entropy) {
+                Ok(done) => done,
+                Err(refused) => {
+                    // The reason is one of the module's fixed texts.
+                    diagnostics.record(alloc::format!(
+                        "{} reason={}",
+                        system_key::diagnostic(message.variant(), &mut message.fields()),
+                        refused.reason.what()
+                    ));
+                    return Err(bag_key_refusal(frame, refused));
+                }
+            };
+            if let Some(note) = result.note
+                && !self.bag_key_notes.contains(&note)
+            {
+                self.bag_key_notes.push(note);
+                diagnostics.record(String::from(note));
+            }
+            // The result may be a decrypted key or a shared secret.
+            let reply = Zeroizing::new(message.reply(&keybag::reply_blob(&result.bytes)));
+            payload.output(&reply).map_err(refuse)?;
+            return Ok(Some(reply_frame(frame, &reply)));
+        }
         if command == system_key::PERFORM_OPERATION {
             let operation = match system_key::operation(message.variant(), &mut fields) {
                 Ok(operation) => operation,
@@ -760,7 +800,8 @@ impl<'a> Message<'a> {
 /// A reply message: a request's `prefix` ([`Message::prefix`]), then
 /// `fields`, with the digest recomputed over the reply.
 fn reply_message(prefix: &[u8], fields: &[u8]) -> Vec<u8> {
-    let mut reply = prefix.to_vec();
+    let mut reply = Vec::with_capacity(prefix.len() + fields.len());
+    reply.extend_from_slice(prefix);
     reply.extend_from_slice(fields);
     let digest = digest(&reply);
     reply[DIGEST_START..DIGEST_START + DIGEST_BYTES].copy_from_slice(&digest);

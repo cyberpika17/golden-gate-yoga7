@@ -4136,6 +4136,7 @@ fn a_device_on_a_share_refuses_what_the_share_would_not_hold() {
         Some(ShareState {
             held: HELD.load(Ordering::Relaxed),
             limit: 1024 << 20,
+            own: 0,
         })
     }
     let mut device = device_on(MockBackend::new());
@@ -4229,6 +4230,7 @@ fn an_8_gb_pcs_device_counts_the_places_its_blocks_have() {
         Some(ShareState {
             held: held << 20,
             limit: 1414 << 20,
+            own: 0,
         })
     }
     // As many texels as 3454x2160 with its 12 levels.
@@ -4280,6 +4282,7 @@ fn guest_ram_a_device_imports_takes_none_of_the_share() {
         Some(ShareState {
             held: 400 << 20,
             limit: 1024 << 20,
+            own: 0,
         })
     }
     let mut device = device_on(MockBackend::new());
@@ -4341,6 +4344,7 @@ fn freeing_spare_blocks_retries_only_when_the_share_has_room() {
         Some(ShareState {
             held: 400 << 20,
             limit: 1024 << 20,
+            own: 0,
         })
     });
     let live: u64 = device.backend().live_memory.values().sum();
@@ -4359,6 +4363,7 @@ fn freeing_spare_blocks_retries_only_when_the_share_has_room() {
         Some(ShareState {
             held: 535 << 20,
             limit: 544 << 20,
+            own: 0,
         })
     });
     device.backend().spare_bytes = 16 << 20;
@@ -4385,6 +4390,7 @@ fn a_device_short_of_memory_waits_for_the_work_in_flight_before_it_refuses() {
         Some(ShareState {
             held: 400 << 20,
             limit: 1024 << 20,
+            own: 0,
         })
     }
     let mut backend = MockBackend::new();
@@ -4448,6 +4454,7 @@ fn a_device_whose_work_in_flight_runs_on_refuses_after_its_wait() {
         Some(ShareState {
             held: 400 << 20,
             limit: 1024 << 20,
+            own: 0,
         })
     }
     let mut device = device_on(MockBackend::new());
@@ -7036,6 +7043,7 @@ fn an_integrated_gpus_memory_note_names_where_its_memory_comes_from() {
         Some(ShareState {
             held: 480 << 20,
             limit: 2560 << 20,
+            own: 0,
         })
     }
     let integrated = || {

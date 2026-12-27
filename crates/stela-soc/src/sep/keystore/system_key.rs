@@ -473,6 +473,12 @@ impl ParameterDiagnostic {
                         b"oc" => "oc",
                         b"osgn" => "osgn",
                         b"osa" => "osa",
+                        b"oa" => "oa",
+                        b"ock" => "ock",
+                        b"od" => "od",
+                        b"odel" => "odel",
+                        b"oe" => "oe",
+                        b"okd" => "okd",
                         b"oskc" => "oskc",
                         b"oska" => "oska",
                         b"osko" => "osko",
@@ -509,7 +515,7 @@ impl ParameterDiagnostic {
     }
 }
 
-fn parameter_number(entry: &mut Cursor<'_>) -> Result<u32> {
+pub(super) fn parameter_number(entry: &mut Cursor<'_>) -> Result<u32> {
     let bytes = der::unsigned(entry.take(2)?.value)?;
     if bytes.len() > 4 {
         return Err(refuse!("SEP keystore integer is oversized"));
