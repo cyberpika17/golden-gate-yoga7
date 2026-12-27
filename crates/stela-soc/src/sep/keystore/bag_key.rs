@@ -22,7 +22,19 @@
 //!   0x5b60c) the text as `d`, delete (`odel`, 0x5ba2c) nothing more;
 //! - encrypt's reply is one DER element, which decrypt (`od`, 0x5b80c)
 //!   sends back as `d` unopened. With `rk`'s version `kv` absent or 0 it
-//!   first takes the element apart into Apple's `tag` and `pd`, so `kv` is 1.
+//!   first takes the element apart into Apple's `tag` and `pd`, so `kv` is 1;
+//! - decapsulate (`okd`, 0x5c96c) sends the ciphertext as `d`. Its reply is
+//!   the shared secret itself: CryptoTokenKit hands it on unopened
+//!   (`-[TKLocalSEPRefKey decapsulateKey:...]` 0x35fc8), where it first takes
+//!   compute key's out of its OCTET STRING (0x359d8).
+//!
+//! **Kyber.** CryptoTokenKit's `_initWithKeyType:...` sends type 10 for
+//! `kSecAttrKeyTypeKyber` of 1024 (0x35344). That is not round-3 Kyber:
+//! 26B123 libcorecrypto's `cckem_kyber1024` encapsulates and decapsulates with
+//! the functions of its ML-KEM-1024, FIPS 203, and differs only in how a seed
+//! becomes a key, which no peer sees. The other algorithm would give other
+//! secrets and no error. The public key is `pub` as it stands
+//! (`_aks_ref_key_get_public_key` imports only elliptic curve types).
 //!
 //! **Access control.** `ed` is a dictionary whose `acl` maps an operation, or
 //! `dacl` for the others, to a constraint. Only constraints that are a
@@ -31,11 +43,12 @@
 //! ACM context is ever consulted, and one's presence proves nothing.
 //!
 //! **Keys.** Stela's, not Apple's format: a fresh public salt with the class
-//! key gives the P-256 scalar (normalized to its compact point) or the
-//! AES-256-GCM key. The blob holds the salt, the class, the type and the
-//! public key under a MAC of the bag's that also covers `ed`; no secret. It
-//! works on this machine with this bag, and after a passcode change. The SEP
-//! keeps no list of keys, so delete only checks its blob: [`DELETED`].
+//! key gives the P-256 scalar (normalized to its compact point), the
+//! AES-256-GCM key or the ML-KEM-1024 seed. The blob holds the salt, the
+//! class, the type and the public key under a MAC of the bag's that also
+//! covers `ed`; no secret. It works on this machine with this bag, and after a
+//! passcode change. The SEP keeps no list of keys, so delete only checks its
+//! blob: [`DELETED`].
 //!
 //! **Statuses.** secd takes the generic failure and a decode error as "Item
 //! can't be decrypted on this device, ever, so drop the item"
@@ -54,6 +67,7 @@ use super::{FAILURE, Fields, reference_key};
 use aes_gcm::aead::{AeadInOut, KeyInit};
 use alloc::vec::Vec;
 use hmac::{Hmac, Mac};
+use ml_kem::kem::{Decapsulate, KeyExport};
 use p256::elliptic_curve::point::AffineCoordinates;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{ProjectivePoint, PublicKey, SecretKey};
@@ -73,14 +87,20 @@ pub(super) const NOT_PERMITTED: u8 = 0xfe;
 /// Status -3: 0xe00002f0, `kIOReturnNotFound`, from the same table.
 pub(super) const NOT_FOUND: u8 = 0xfd;
 
-/// Key types: `key_type_sym` and `key_type_asym_ec_p256`.
+/// Key types: `key_type_sym`, `key_type_asym_ec_p256` and Kyber-1024, by the
+/// module's notes.
 const SYMMETRIC: u32 = 0;
 const P256: u32 = 4;
+const KYBER_1024: u32 = 10;
 /// `kv`; see the module's notes on decrypt.
 const VERSION: u32 = 1;
 const SALT_BYTES: usize = 32;
 const MAC_BYTES: usize = 32;
 const PUBLIC_BYTES: usize = 32;
+/// ML-KEM-1024's encapsulation key, and its ciphertext.
+const KYBER_PUBLIC_BYTES: usize = 1568;
+const KYBER_TEXT_BYTES: usize = 1568;
+const KYBER_SEED_BYTES: usize = 64;
 /// An uncompressed SEC1 point, as SecKey exports a P-256 public key.
 const PEER_BYTES: usize = 65;
 /// SHA-1, SHA-224, SHA-256, SHA-384 and SHA-512: ECDSA takes a digest's
@@ -110,6 +130,7 @@ const ACL_NAMES: [&[u8]; 10] = [
 const DESCRIPTOR_DOMAIN: &[u8] = b"Stela SEP keybag key descriptor v1\0";
 const SCALAR_DOMAIN: &[u8] = b"Stela SEP keybag key P-256 scalar v1\0";
 const SYMMETRIC_DOMAIN: &[u8] = b"Stela SEP keybag key AES-256-GCM v1\0";
+const KYBER_DOMAIN: &[u8] = b"Stela SEP keybag key ML-KEM-1024 seed v1\0";
 const TEXT_DOMAIN: &[u8] = b"Stela SEP keybag key text v1\0";
 const NONCE_BYTES: usize = 12;
 const TAG_BYTES: usize = 16;
@@ -227,6 +248,11 @@ impl<'a> Request<'a> {
                 let class_key = class_key()?;
                 key.permits(operation)?;
                 agree(&key.scalar(&class_key)?, peer)
+            }
+            (b"okd", KYBER_1024, Some(text), None) => {
+                let class_key = class_key()?;
+                key.permits(operation)?;
+                decapsulate(&kyber(&class_key, key.salt), octets(text)?)
             }
             (b"oe", SYMMETRIC, Some(text), None) => {
                 let class_key = class_key()?;
@@ -409,7 +435,7 @@ fn mac(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
 struct Descriptor<'a> {
     class: u32,
     kind: u32,
-    /// The compact public key; empty for a symmetric key.
+    /// The compact or encapsulation key; empty for a symmetric key.
     public: &'a [u8],
     salt: &'a [u8],
     /// The whole `ed` element.
@@ -499,6 +525,7 @@ impl<'a> Descriptor<'a> {
         let (kind, tag, salt) = (kind?, tag?, salt?);
         let public = match (kind, public) {
             (P256, Some(public)) if public.len() == PUBLIC_BYTES => public,
+            (KYBER_1024, Some(public)) if public.len() == KYBER_PUBLIC_BYTES => public,
             (SYMMETRIC, None) => &[],
             _ => return None,
         };
@@ -547,6 +574,16 @@ fn scalar(class_key: &[u8; 32], salt: &[u8]) -> Result<SecretKey> {
     )))
 }
 
+/// The ML-KEM-1024 key of `salt` under a class key: FIPS 203's `d` and `z`
+/// are a MAC each.
+fn kyber(class_key: &[u8; 32], salt: &[u8]) -> ml_kem::DecapsulationKey1024 {
+    let mut seed = Zeroizing::new([0; KYBER_SEED_BYTES]);
+    for (half, name) in seed.as_chunks_mut().0.iter_mut().zip([b"d", b"z"]) {
+        *half = *mac(class_key, &[KYBER_DOMAIN, salt, name]);
+    }
+    ml_kem::DecapsulationKey1024::from_seed((*seed).into())
+}
+
 fn create(
     bags: &Keybags,
     handle: i32,
@@ -567,7 +604,7 @@ fn create(
             "SEP keybag key creation is incomplete or mixed"
         )));
     };
-    if !matches!(kind, SYMMETRIC | P256) {
+    if !matches!(kind, SYMMETRIC | P256 | KYBER_1024) {
         return Err(invalid(refuse!("SEP keybag key type is not implemented")));
     }
     if external.len() > MAX_EXTERNAL || permitted(external, DEFAULT_ACL).is_none() {
@@ -585,6 +622,10 @@ fn create(
             .to_encoded_point(false)
             .x()
             .expect("an uncompressed point has its x")
+            .to_vec(),
+        KYBER_1024 => kyber(&class_key, &salt)
+            .encapsulation_key()
+            .to_bytes()
             .to_vec(),
         _ => Vec::new(),
     };
@@ -631,6 +672,18 @@ fn agree(secret: &SecretKey, peer: &[u8]) -> Result<Done> {
     let shared = (ProjectivePoint::from(*peer.as_affine()) * **scalar).to_affine();
     let x = Zeroizing::new(<[u8; 32]>::from(shared.x()));
     Ok(Done::new(tagged(4, &*x)))
+}
+
+/// The reply is the 32 bytes of the shared secret, in no DER element. An
+/// altered ciphertext gives another secret and no error, as FIPS 203 has it.
+fn decapsulate(secret: &ml_kem::DecapsulationKey1024, text: &[u8]) -> Result<Done> {
+    let text = <&[u8; KYBER_TEXT_BYTES]>::try_from(text).map_err(|_| {
+        unavailable(refuse!(
+            "SEP keybag key's encapsulated text is not ML-KEM-1024's length"
+        ))
+    })?;
+    let shared = Zeroizing::new(secret.decapsulate(text.into()));
+    Ok(Done::new(shared.to_vec()))
 }
 
 /// The reply is an OCTET STRING of a nonce, the encrypted text and its tag.

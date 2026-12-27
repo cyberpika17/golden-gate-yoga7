@@ -3,7 +3,9 @@ use super::super::system_key::PERFORM_OPERATION;
 use super::*;
 use crate::sep::transaction::Refusal;
 use alloc::{boxed::Box, vec};
+use ml_kem::EncapsulationKey1024;
 use p256::ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier};
+use sha2::Digest;
 
 /// Change lock state's operations (`super::keybag`).
 const UNLOCK: u32 = 0;
@@ -165,6 +167,37 @@ fn the_logged_creations_return_keys_that_keep_the_clients_external_data() {
     assert_eq!(sep.notes(), [CREATED]);
 }
 
+/// The SHA-256 of what the first build with each key type wrote, on fixed
+/// roots and entropy. Stored keys and texts depend on every byte: never change
+/// these values.
+#[test]
+fn stored_keys_and_texts_keep_their_first_builds_bytes() {
+    let mut sep = Sep::new(ROOT);
+    sep.login();
+    let digest = |bytes: &[u8]| hex::encode(sha2::Sha256::digest(bytes));
+    let key = sep.key(P256, CLASS);
+    assert_eq!(
+        digest(&key),
+        "00177c129c49d009fa984c9afbad86d2814f6c6e4c4d19efc6246f1c4afd56b5"
+    );
+    let key = sep.key(SYMMETRIC, CLASS);
+    assert_eq!(
+        digest(&key),
+        "0ae2bc3136da0cf0d9a78de34607fe24469155000c3abf391421138ff78385a7"
+    );
+    let request = operation(b"oe", &key, Some(tagged(4, b"item key")), None);
+    let sealed = sep.operate(SESSION_BAG, &request).unwrap();
+    assert_eq!(
+        digest(&sealed),
+        "2f9105e5d708da0cb4e250723261d184d452a5e7e63659c33a71facc6eb41c91"
+    );
+    let key = sep.key(KYBER_1024, 8);
+    assert_eq!(
+        digest(&key),
+        "dc5d0fc84793328e1baa706b9969f4eb2a6146ac89c7f75419e7dd46848248f9"
+    );
+}
+
 #[test]
 fn a_signature_verifies_for_every_digest_length_and_no_other_length_signs() {
     let mut sep = Sep::new(ROOT);
@@ -210,6 +243,79 @@ fn key_agreement_gives_the_secret_the_peer_computes() {
     ] {
         assert_eq!(status(agree(&mut sep, bad)), NOT_FOUND);
     }
+}
+
+/// Apple's own Kyber-1024 encapsulated to this public key: 26B123
+/// libcorecrypto's `ccmlkem_kem_encapsulate` with `cckyber1024_params`, run in
+/// an emulator with the message as its random bytes. Round-3 Kyber fails this.
+#[test]
+fn a_kyber_1024_key_opens_what_apples_corecrypto_encapsulated() {
+    let digest = |bytes: &[u8]| hex::encode(sha2::Sha256::digest(bytes));
+    let secret = ml_kem::DecapsulationKey1024::from_seed([0x33; KYBER_SEED_BYTES].into());
+    let public = secret.encapsulation_key();
+    assert_eq!(
+        digest(&public.to_bytes()),
+        "1243015c5fe87c54699b81bd6ed3f40c5081fbb86a7e6ac87f9b7259e8694e37"
+    );
+    let message: [u8; 32] = core::array::from_fn(|at| 0x40 + at as u8);
+    let (text, _) = public.encapsulate_deterministic(&message.into());
+    assert_eq!(
+        digest(&text),
+        "fe4dd0f2b104b7e2e18763fcfac8c99a7d34cb56af7b511190aa25d729d422ee"
+    );
+    assert_eq!(
+        hex::encode(&*decapsulate(&secret, &text).unwrap().bytes),
+        "8fa04330c3a41a899eb0c32599a834135333d1c607873f62a8cc2055455d7c3a"
+    );
+}
+
+/// The creation identityservices' key asks for, by the laptop's log: type 10,
+/// class 8 and an `ed` of 20 bytes.
+#[test]
+fn a_kyber_1024_key_decapsulates_to_the_bare_secret_its_peer_has() {
+    let mut sep = Sep::new(ROOT);
+    let saved = sep.login();
+    let key = sep.key(KYBER_1024, 8);
+    assert_ne!(key, sep.key(KYBER_1024, 8));
+    let public = Descriptor::parse(&key).unwrap().0.public.to_vec();
+    let peer = EncapsulationKey1024::new(public.as_slice().try_into().unwrap()).unwrap();
+    let (text, shared) = peer.encapsulate_deterministic(&[7; 32].into());
+    let open = |sep: &mut Sep, key: &[u8], text: &[u8]| {
+        let request = operation(b"okd", key, Some(tagged(4, text)), None);
+        sep.operate(SESSION_BAG, &request)
+    };
+    // No OCTET STRING around it: the client opens none.
+    assert_eq!(open(&mut sep, &key, &text).unwrap(), shared.to_vec());
+    // Another text of the right length is another secret and no error.
+    let mut altered = text.to_vec();
+    altered[0] ^= 1;
+    let other = open(&mut sep, &key, &altered).unwrap();
+    assert_eq!(other.len(), 32);
+    assert_ne!(other, shared.to_vec());
+    let longer = [&text[..], &[0]].concat();
+    for bad in [&[][..], &text[..1088], &text[..1567], &longer] {
+        assert_eq!(status(open(&mut sep, &key, bad)), NOT_FOUND);
+    }
+    // A blob whose public key or type (its `kt` element) was altered.
+    let end = key.windows(8).position(|at| at == &public[..8]).unwrap();
+    let kind = key.windows(4).position(|at| at == b"kt\x02\x01").unwrap() + 4;
+    assert_eq!(key[kind], KYBER_1024 as u8);
+    for (at, to) in [(end, key[end] ^ 1), (kind, P256 as u8), (kind, 0)] {
+        let mut foreign = key.clone();
+        foreign[at] = to;
+        assert_eq!(status(open(&mut sep, &foreign, &text)), FAILURE);
+    }
+    // The next boot, before and after the login, and a new passcode.
+    let guarded = sep.key(KYBER_1024, 9);
+    let mut sep = Sep::new(ROOT);
+    let handle = sep.load(&saved).unwrap();
+    sep.bind(handle).unwrap();
+    assert_eq!(open(&mut sep, &key, &text).unwrap(), shared.to_vec());
+    assert_eq!(status(open(&mut sep, &guarded, &text)), NOT_PERMITTED);
+    sep.lock_state(UNLOCK, SECRET).unwrap();
+    open(&mut sep, &guarded, &text).unwrap();
+    sep.change(SESSION_BAG, SECRET, b"battery staple").unwrap();
+    assert_eq!(open(&mut sep, &key, &text).unwrap(), shared.to_vec());
 }
 
 #[test]
@@ -389,7 +495,7 @@ fn the_access_list_decides_each_operation_and_unknown_constraints_make_no_key() 
                 .is_err()
         );
     }
-    for kind in [1, 2, 3, 5, 6, 7, 8] {
+    for kind in [1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16] {
         let request = creation(kind, CLASS, &token_access());
         assert_eq!(status(sep.operate(SESSION_BAG, &request)), FAILURE);
     }
@@ -400,6 +506,7 @@ fn attestation_and_operations_of_the_other_key_type_are_not_served() {
     let mut sep = Sep::new(ROOT);
     sep.login();
     let (p256, symmetric) = (sep.key(P256, CLASS), sep.key(SYMMETRIC, CLASS));
+    let kyber = sep.key(KYBER_1024, CLASS);
     let data = || Some(tagged(4, &[3; 32]));
     let peer = SecretKey::from_slice(&[0x17; 32]).unwrap().public_key();
     let peer = peer.to_encoded_point(false);
@@ -413,7 +520,14 @@ fn attestation_and_operations_of_the_other_key_type_are_not_served() {
         (&p256, b"osgn", data(), Some(peer.as_bytes())),
         (&symmetric, b"osgn", data(), None),
         (&symmetric, b"ock", None, Some(peer.as_bytes())),
+        (&symmetric, b"okd", data(), None),
         (&symmetric, b"zz", None, None),
+        (&kyber, b"oa", None, None),
+        (&kyber, b"okd", None, None),
+        (&kyber, b"oke", None, None),
+        (&kyber, b"osgn", data(), None),
+        (&kyber, b"ock", None, Some(peer.as_bytes())),
+        (&kyber, b"od", data(), None),
     ] {
         let request = operation(name, key, data, public);
         assert_eq!(status(sep.operate(SESSION_BAG, &request)), NOT_FOUND);

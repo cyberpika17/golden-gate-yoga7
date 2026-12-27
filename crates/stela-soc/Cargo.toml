@@ -43,6 +43,9 @@ hex = { version = "0.4", default-features = false, features = ["alloc"] }
 # ACM's transport encryption: AES-256-GCM with a 16-byte IV, the same
 # pinned release stela-tls takes.
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
+# The keybag keys CryptoTokenKit calls Kyber-1024. macOS's corecrypto runs
+# FIPS 203 for them, so a round-3 Kyber crate would give other secrets.
+ml-kem = { version = "=0.3.8", default-features = false, features = ["alloc", "zeroize"] }
 
 [dev-dependencies]
 stela-soc-data = { path = "../stela-soc-data", features = ["test-support"] }
@@ -51,5 +54,7 @@ stela-formats = { path = "../stela-formats", features = ["test-support"] }
 stela-contracts = { path = "../stela-contracts", features = ["test-support"] }
 # The drivers' RAM disk, which the USB mass-storage peer tests run on.
 stela-drivers = { path = "../stela-drivers", features = ["ram-disk"] }
+# Encapsulation with a fixed message, for known answers.
+ml-kem = { version = "=0.3.8", default-features = false, features = ["hazmat"] }
 # An independent AES the cipher models are checked against.
 aes = { version = "0.8", default-features = false }

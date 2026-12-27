@@ -214,6 +214,13 @@ pub fn step(current: u32, max: u32, event: u32) -> Option<u32> {
     }
 }
 
+/// How many of the 16 stops [`step`] moves on `level` of `max` reaches, as
+/// the brightness picture shows it ([`crate::brightness_bar`]).
+pub fn stops(level: u32, max: u32) -> u32 {
+    let reached = |&&pm: &&u32| max != 0 && stop_level(max, pm) <= level;
+    STOPS_PER_MILLE.iter().filter(reached).count() as u32
+}
+
 /// The ACPI notifications already named in the boot log ([`Self::first`]),
 /// each kept as a nonzero hash of its device's path and its value, at most
 /// `N` of them; lock-free, as the firmware's notifications arrive as
@@ -332,6 +339,20 @@ pub fn report(raw: Option<Raw<'_>>, started: Option<u32>, after: u32) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stops_reached_follow_each_key() {
+        assert_eq!(stops(400_000, 400_000), 16);
+        assert_eq!(stops(372_000, 400_000), 15);
+        assert_eq!(stops(6000, 400_000), 1);
+        assert_eq!(stops(5999, 400_000), 0);
+        assert_eq!(stops(0, 0), 0);
+        let mut level = 400_000;
+        for reached in (1..16).rev() {
+            level = step(level, 400_000, NOTIFY_DEC).unwrap();
+            assert_eq!(stops(level, 400_000), reached);
+        }
+    }
 
     /// One line says which driver owns the backlight and what it did to it,
     /// for a report like Fennec's of the lowest brightness as the GPU

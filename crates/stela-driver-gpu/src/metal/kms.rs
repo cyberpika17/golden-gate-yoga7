@@ -54,6 +54,10 @@
 //! again ([`Display::watch`]), as Linux's fbdev helper does on a hot-plug
 //! event, and one connected after the take joins the picture if it can,
 //! scaled as at the take.
+//!
+//! A small picture of Stela's own can lie over the guest's on a built-in
+//! panel, on the controller's cursor plane, which nothing else here uses:
+//! the guest's pointer is composed into its frames ([`Display::show_bar`]).
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ops::Range;
@@ -72,6 +76,7 @@ const fn request<T>(number: u32) -> u32 {
 
 const GET_RESOURCES: u32 = request::<CardResources>(0xa0);
 const SET_CRTC: u32 = request::<Crtc>(0xa2);
+const CURSOR: u32 = request::<Cursor>(0xa3);
 const GET_ENCODER: u32 = request::<Encoder>(0xa6);
 const GET_CONNECTOR: u32 = request::<Connector>(0xa7);
 const PAGE_FLIP: u32 = request::<PageFlip>(0xb0);
@@ -135,6 +140,17 @@ const PROPERTY_VALUES: usize = 8;
 /// `DRM_FORMAT_XRGB8888`: blue in the low byte of the little-endian pixel.
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const BYTES_PER_PIXEL: u32 = 4;
+/// `DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE`: the cursor's buffer and place.
+const CURSOR_SET: u32 = 1 | 2;
+/// `DRM_MODE_CURSOR_BO`, which with no buffer takes the cursor off.
+const CURSOR_BUFFER: u32 = 1;
+/// The size of the picture [`Display::show_bar`] shows. amdgpu's DCN takes a
+/// cursor of up to 256 by 256 pixels whose rows are 64, 128 or 256 of them,
+/// with none between (`dm_check_cursor_fb`).
+pub const BAR: (u32, u32) = (256, 64);
+/// Off the raster by the largest cursor's size, where amdgpu turns the
+/// hardware's cursor off (`amdgpu_dm_plane_get_cursor_position`).
+const BAR_HIDDEN: (i32, i32) = (-256, -256);
 /// `EBUSY`, as a negative result.
 const BUSY: i64 = -16;
 /// Hotplug may change a list between its size query and its data query.
@@ -232,6 +248,19 @@ struct Crtc {
     gamma_size: u32,
     mode_valid: u32,
     mode: ModeInfo,
+}
+
+/// `struct drm_mode_cursor`.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct Cursor {
+    flags: u32,
+    crtc: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    handle: u32,
 }
 
 /// `struct drm_mode_create_dumb`.
@@ -527,6 +556,17 @@ struct Head {
     off: bool,
 }
 
+/// The buffer [`Display::show_bar`] draws in, on the cursor plane of
+/// controller `crtc` for as long as this exists. The driver pins it in video
+/// memory while it is there, so the mapping, made after, stays good.
+#[derive(Debug)]
+struct Bar {
+    crtc: u32,
+    handle: u32,
+    pixels: NonNull<u32>,
+    bytes: usize,
+}
+
 /// How a scaled output shows the picture.
 #[derive(Clone, Copy, Debug)]
 struct Scaling {
@@ -601,6 +641,9 @@ pub struct Display<D> {
     listings: Vec<Listing>,
     /// The connector [`Self::join`] or [`Self::restore`] last read.
     looked: Option<Listing>,
+    /// What [`Self::show_bar`] shows, from its first call until its output
+    /// is set anew or turned off.
+    bar: Option<Bar>,
 }
 
 /// Looks at which a shown output connected again is set once more, or a
@@ -2046,6 +2089,7 @@ impl<D: Drm> Display<D> {
             retime: None,
             listings,
             looked: None,
+            bar: None,
         };
         if let Err(error) = display.light(0) {
             release_all(&mut display.drm, &display.buffers);
@@ -2102,6 +2146,7 @@ impl<D: Drm> Display<D> {
     /// the buffer on screen, shrunk where it is to be. A refused shrink turns
     /// the controller off again, as it would show a corner of the picture.
     fn set_mode(&mut self, index: usize) -> Result<(), Error> {
+        self.drop_bar(Some(self.heads[index].crtc));
         let head = &self.heads[index];
         let mut connectors = head.connector;
         let mut set = Crtc {
@@ -2157,11 +2202,167 @@ impl<D: Drm> Display<D> {
 
     /// Turn head `index`'s controller off.
     fn crtc_off(&mut self, index: usize) -> Result<(), Error> {
+        self.drop_bar(Some(self.heads[index].crtc));
         let mut off = Crtc {
             id: self.heads[index].crtc,
             ..Crtc::default()
         };
         call(&mut self.drm, SET_CRTC, &mut off)
+    }
+
+    /// Lay a picture of [`BAR`]'s size over the guest's on the built-in
+    /// panel, low in its middle, until [`Self::hide_bar`]: `pixel` gives each
+    /// pixel's premultiplied ARGB. No frame, buffer or flip changes: the
+    /// controller blends its cursor plane in as it scans out, over a still
+    /// screen too. `false`, with no request made to show it, where a request
+    /// must wait, the outputs are dark, the driver is not amdgpu or no lit
+    /// panel runs the picture unscaled.
+    ///
+    /// The first call puts the buffer on the plane, which may wait for the
+    /// flip under way to land. While it stays there amdgpu moves and changes
+    /// it at once (`drm_atomic_helper_async_check`), so it is hidden by a
+    /// move. A refusal gives the buffer back and leaves the display as it was.
+    pub fn show_bar(&mut self, pixel: impl Fn(u32, u32) -> u32) -> Result<bool, Error> {
+        if self.dark || self.power.is_some() || !self.drm.immediate() {
+            return Ok(false);
+        }
+        let panel = self
+            .heads
+            .iter()
+            .find(|head| head.port.panel() && !head.off && !head.lost && head.scaling.is_none());
+        let Some((crtc, size)) = panel.map(|head| (head.crtc, size_of_mode(&head.mode))) else {
+            return Ok(false);
+        };
+        if size.0 < BAR.0 || size.1 < BAR.1 * 2 || !driver_is(&mut self.drm, b"amdgpu") {
+            return Ok(false);
+        }
+        if self.bar.as_ref().is_some_and(|bar| bar.crtc != crtc) {
+            self.drop_bar(None);
+        }
+        if self.bar.is_none() {
+            self.bar = Some(self.make_bar(crtc)?);
+        }
+        let Some(bar) = &self.bar else {
+            return Ok(false);
+        };
+        for y in 0..BAR.1 {
+            for x in 0..BAR.0 {
+                // SAFETY: the mapping holds [`BAR`]'s pixels with none
+                // between rows ([`Self::make_bar`]).
+                unsafe {
+                    let at = bar.pixels.as_ptr().add((y * BAR.0 + x) as usize);
+                    at.write_volatile(pixel(x, y));
+                }
+            }
+        }
+        let handle = bar.handle;
+        let place = (
+            ((size.0 - BAR.0) / 2) as i32,
+            (size.1 - size.1 / 8 - BAR.1) as i32,
+        );
+        // Named again though it is there: a panel in self refresh shows a
+        // changed buffer only once the driver is told.
+        let shown = self.set_cursor(crtc, handle, place);
+        if shown.is_err() {
+            self.drop_bar(None);
+        }
+        shown.map(|()| true)
+    }
+
+    /// Hide what [`Self::show_bar`] shows, if anything. A refusal takes the
+    /// buffer off its plane instead.
+    pub fn hide_bar(&mut self) -> Result<(), Error> {
+        let Some((crtc, handle)) = self.bar.as_ref().map(|bar| (bar.crtc, bar.handle)) else {
+            return Ok(());
+        };
+        let hidden = self.set_cursor(crtc, handle, BAR_HIDDEN);
+        if hidden.is_err() {
+            self.drop_bar(None);
+        }
+        hidden
+    }
+
+    /// A buffer for [`Self::show_bar`] on controller `crtc`'s cursor plane,
+    /// hidden, then mapped: putting it there may move it.
+    fn make_bar(&mut self, crtc: u32) -> Result<Bar, Error> {
+        let mut dumb = CreateDumb {
+            width: BAR.0,
+            height: BAR.1,
+            bits_per_pixel: BYTES_PER_PIXEL * 8,
+            ..CreateDumb::default()
+        };
+        call(&mut self.drm, CREATE_DUMB, &mut dumb)?;
+        let handle = dumb.handle;
+        let made = self.place_bar(crtc, &dumb);
+        if made.is_err() {
+            release(&mut self.drm, handle, None, None);
+        }
+        made
+    }
+
+    fn place_bar(&mut self, crtc: u32, dumb: &CreateDumb) -> Result<Bar, Error> {
+        let handle = dumb.handle;
+        let row = BAR.0 * BYTES_PER_PIXEL;
+        let bytes = usize::try_from(dumb.size).map_err(|_| Error::InvalidBuffer)?;
+        if dumb.pitch != row || dumb.size < u64::from(row * BAR.1) {
+            return Err(Error::InvalidBuffer);
+        }
+        self.set_cursor(crtc, handle, BAR_HIDDEN)?;
+        let mut map = MapDumb {
+            handle,
+            ..MapDumb::default()
+        };
+        let mapped = call(&mut self.drm, MAP_DUMB, &mut map)
+            .and_then(|()| self.drm.map(map.offset, bytes).ok_or(Error::Map));
+        match mapped {
+            Ok(pixels) => Ok(Bar {
+                crtc,
+                handle,
+                pixels: pixels.cast(),
+                bytes,
+            }),
+            Err(error) => {
+                self.clear_cursor(crtc);
+                Err(error)
+            }
+        }
+    }
+
+    /// Take the buffer off its plane and give it back, where it is on
+    /// controller `crtc` (`None`: on any). A controller is set or turned off
+    /// with no cursor, as it was before one was shown.
+    fn drop_bar(&mut self, crtc: Option<u32>) {
+        let on = |bar: &mut Bar| crtc.is_none_or(|crtc| crtc == bar.crtc);
+        let Some(bar) = self.bar.take_if(on) else {
+            return;
+        };
+        self.clear_cursor(bar.crtc);
+        let mapping = Some((bar.pixels.cast(), bar.bytes));
+        release(&mut self.drm, bar.handle, None, mapping);
+    }
+
+    /// Show buffer `handle` of [`BAR`]'s size on `crtc`'s cursor plane.
+    fn set_cursor(&mut self, crtc: u32, handle: u32, (x, y): (i32, i32)) -> Result<(), Error> {
+        let mut cursor = Cursor {
+            flags: CURSOR_SET,
+            crtc,
+            x,
+            y,
+            width: BAR.0,
+            height: BAR.1,
+            handle,
+        };
+        call(&mut self.drm, CURSOR, &mut cursor)
+    }
+
+    /// Take `crtc`'s cursor off. A refusal has nothing to follow it.
+    fn clear_cursor(&mut self, crtc: u32) {
+        let mut cursor = Cursor {
+            flags: CURSOR_BUFFER,
+            crtc,
+            ..Cursor::default()
+        };
+        let _ = call(&mut self.drm, CURSOR, &mut cursor);
     }
 
     /// Turn every shown output off (`false`), as display sleep does, or on

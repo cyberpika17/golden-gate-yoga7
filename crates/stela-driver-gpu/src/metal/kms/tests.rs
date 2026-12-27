@@ -1,6 +1,7 @@
 use super::*;
 use alloc::{vec, vec::Vec};
 
+mod bar;
 mod listing;
 mod outputs;
 mod power;
@@ -132,6 +133,12 @@ struct Card {
     planes_set: Vec<(u32, u32, u32, [i64; 4], [u32; 4])>,
     /// What every plane set answers instead.
     plane_error: Option<i64>,
+    /// Each cursor request: its controller, place and buffer.
+    cursors: Vec<(u32, (i32, i32), u32)>,
+    /// The controller and buffer of the cursor shown or hidden by a move.
+    cursor: Option<(u32, u32)>,
+    /// Cursor requests to answer before one that gives a buffer is refused.
+    cursor_refused_after: Option<u32>,
 }
 
 impl Card {
@@ -186,6 +193,9 @@ impl Card {
             universal: false,
             planes_set: Vec::new(),
             plane_error: None,
+            cursors: Vec::new(),
+            cursor: None,
+            cursor_refused_after: None,
         }
     }
 
@@ -350,6 +360,24 @@ unsafe impl Drm for &mut Card {
                         ],
                     ));
                 }
+                CURSOR => {
+                    assert!(self.immediate, "a cursor asked where it must wait");
+                    let set = &*argument.cast::<Cursor>();
+                    let place = (set.x, set.y);
+                    self.cursors.push((set.crtc, place, set.handle));
+                    if set.handle == 0 {
+                        assert_eq!(set.flags, CURSOR_BUFFER);
+                        self.cursor = None;
+                        return 0;
+                    }
+                    assert_eq!((set.flags, set.width, set.height), (3, 256, 64));
+                    match &mut self.cursor_refused_after {
+                        Some(0) => return -22,
+                        Some(left) => *left -= 1,
+                        None => {}
+                    }
+                    self.cursor = Some((set.crtc, set.handle));
+                }
                 MAP_DUMB => (*argument.cast::<MapDumb>()).offset = 0x1000,
                 SET_CRTC => {
                     let crtc = &*argument.cast::<Crtc>();
@@ -359,6 +387,8 @@ unsafe impl Drm for &mut Card {
                         other => panic!("controller {other}"),
                     };
                     self.mode_sets += 1;
+                    let cursor = self.cursor.map(|(on, _)| on);
+                    assert_ne!(cursor, Some(crtc.id), "set with a cursor on it");
                     if let Some(error) = self.set_error.take() {
                         return error;
                     }
@@ -528,6 +558,7 @@ fn requests_match_linux() {
     assert_eq!(GET_CONNECTOR, 0xc050_64a7);
     assert_eq!(GET_ENCODER, 0xc014_64a6);
     assert_eq!(SET_CRTC, 0xc068_64a2);
+    assert_eq!(CURSOR, 0xc01c_64a3);
     assert_eq!(PAGE_FLIP, 0xc018_64b0);
     assert_eq!(CREATE_DUMB, 0xc020_64b2);
     assert_eq!(MAP_DUMB, 0xc010_64b3);

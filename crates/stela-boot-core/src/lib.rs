@@ -27,6 +27,7 @@ pub mod boot_ident;
 pub mod boot_pe_watch;
 pub mod boot_progress;
 pub mod bounded_spin;
+pub mod brightness_bar;
 pub mod bundle;
 pub mod bundle_repair;
 pub mod chain_check;

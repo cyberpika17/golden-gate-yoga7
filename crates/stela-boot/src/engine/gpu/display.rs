@@ -29,7 +29,7 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::{cell::UnsafeCell, ffi::c_int, ffi::c_void, ptr::NonNull};
-use stela_boot_core::display_choice;
+use stela_boot_core::{brightness_bar, display_choice};
 use stela_contracts::refuse;
 use stela_drivers::gpu::metal::kms::{self, Display, Drm, Error as DisplayError, Watched};
 use stela_soc::machine::{MonitorId, Scanout, ScanoutFormat, ScanoutMode};
@@ -72,6 +72,12 @@ const LOOK_SECONDS: u64 = 1;
 /// probed anew, as Linux's output polling does every 10 s for connectors
 /// whose hot-plug it is not told of.
 const PROBE_LOOKS: u32 = 10;
+
+/// The brightness picture fills the buffer that shows it.
+const _: () = {
+    let (drawn, shown) = (brightness_bar::SIZE, kms::BAR);
+    assert!(drawn.0 == shown.0 && drawn.1 == shown.1);
+};
 
 /// The host scanout the modeled DCP presents to: a bound GPU's display, or,
 /// when none was taken, the bound GPUs' open nodes, looked on until one
@@ -120,6 +126,10 @@ struct KmsScanout {
     /// Last brightness level applied to the Linux `BACKLIGHT_RAW` device,
     /// so rapid keypresses step smoothly even during a DPCD AUX ramp.
     last_backlight: Option<u32>,
+    /// When the brightness picture shows ([`Self::follow_bar`]), and whether
+    /// the log told of the first.
+    bar: brightness_bar::Bar,
+    bar_told: bool,
 }
 
 impl Scanout for KmsScanout {
@@ -241,6 +251,7 @@ impl Scanout for KmsScanout {
         let lid = self.display.is_some() && crate::engine::lid::dark() != self.panel.request();
         let brightness = BRIGHTNESS_EVENT.load(Ordering::Acquire) != 0;
         lid || brightness
+            || self.bar.pending(host::rdtsc())
             || (looking && host::rdtsc() >= self.next_look)
             || self
                 .display
@@ -257,6 +268,7 @@ impl Scanout for KmsScanout {
         }
         self.follow_lid();
         self.follow_brightness();
+        self.follow_bar();
         self.look();
         Ok(())
     }
@@ -377,6 +389,7 @@ impl KmsScanout {
         match client::backlight_set(to) {
             Ok(()) => {
                 self.last_backlight = Some(to);
+                self.bar.want(panel_backlight::stops(to, max));
                 output::arguments(format_args!(
                     "GPU panel backlight: brightness {what} {from} -> {to} of {max}\n"
                 ));
@@ -385,6 +398,51 @@ impl KmsScanout {
                 "GPU panel backlight: brightness {what} {from} -> {to} of {max} refused \
                  ({error})\n"
             )),
+        }
+    }
+
+    /// Show the brightness a key stepped the panel to, or hide it once its
+    /// time is over: macOS, told of an external display, draws no picture of
+    /// its own. Only on the boot CPU, where the request completes at once; a
+    /// refusal ends the picture for this boot and leaves the brightness and
+    /// the frames as they are.
+    fn follow_bar(&mut self) {
+        use brightness_bar::Due;
+        if !on_boot_cpu() {
+            return;
+        }
+        let began = host::rdtsc();
+        let Some(due) = self.bar.take(began, self.tsc_hz) else {
+            return;
+        };
+        let Some((name, display)) = &mut self.display else {
+            return;
+        };
+        let done = match due {
+            Due::Show(filled) => display.show_bar(|x, y| brightness_bar::pixel(filled, x, y)),
+            Due::Hide => display.hide_bar().map(|()| true),
+        };
+        match done {
+            Ok(shown) => {
+                if !core::mem::replace(&mut self.bar_told, true) {
+                    let ticks = host::rdtsc().saturating_sub(began);
+                    let micros = u128::from(ticks) * 1_000_000 / u128::from(self.tsc_hz.max(1));
+                    let what = match shown {
+                        true => "shown over the picture on the panel's cursor plane",
+                        false => "not shown: no lit unscaled panel of amdgpu shows the picture",
+                    };
+                    output::arguments(format_args!(
+                        "GPU {name}: BRIGHTNESS BAR {what}, in {micros} us (the first told)\n"
+                    ));
+                }
+            }
+            Err(error) => {
+                self.bar.refuse();
+                output::arguments(format_args!(
+                    "GPU {name}: BRIGHTNESS BAR refused: {error:?}; not shown again, the keys \
+                     still set the brightness\n"
+                ));
+            }
         }
     }
 
@@ -414,6 +472,8 @@ impl KmsScanout {
             composition: composition::Composition::default(),
             panel: stela_boot_core::lid_panel::PanelPower::new(),
             last_backlight: None,
+            bar: brightness_bar::Bar::default(),
+            bar_told: false,
         }
     }
 
